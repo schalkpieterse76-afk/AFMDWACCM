@@ -1,0 +1,4011 @@
+#!/usr/bin/env python3
+"""
+afmdw.py - AFMDW Accommodation Management Centre (complete)
+
+Features:
+ - Booking CRUD, PDF export, email support
+ - Jobcard management with DEFECT badges for rooms with open jobcards
+ - Monthly report generation (Excel/CSV)
+ - Fixed day calculation: booking from 20/02/2026 to 21/02/2026 = 1 day
+ - Bungalow numbers: 13A, 13B, 14A, 14B, 15A, 15B, 16A, 16B, 17A, 17B, 18A, 18B, 19A, 19B, 20A, 20B
+ - Removed bungalow name field
+"""
+
+from __future__ import annotations
+import os
+import sys
+import json
+import uuid
+import shutil
+import csv
+import smtplib
+import hashlib
+import secrets
+import subprocess
+import re
+from datetime import datetime, date, timedelta
+from email.message import EmailMessage
+from typing import Optional, Tuple, List, Dict, Any
+
+# GUI
+try:
+    import tkinter as tk
+    from tkinter import ttk, messagebox, filedialog, simpledialog
+except Exception as e:
+    raise RuntimeError("tkinter is required") from e
+
+# Optional libraries
+try:
+    from tkcalendar import DateEntry
+except Exception:
+    DateEntry = None
+
+try:
+    from PIL import Image, ImageTk
+    from PIL import ImageDraw
+except Exception:
+    Image = None
+    ImageTk = None
+    ImageDraw = None
+
+try:
+    from reportlab.pdfgen import canvas as pdf_canvas
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.utils import ImageReader
+except Exception:
+    pdf_canvas = None
+    A4 = (595.27, 841.89)
+    ImageReader = None
+
+try:
+    from openpyxl import Workbook, load_workbook
+    from openpyxl.chart import BarChart, PieChart, Reference, LineChart
+    from openpyxl.chart.label import DataLabelList
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+except Exception:
+    Workbook = None
+    load_workbook = None
+    BarChart = None
+    PieChart = None
+    Reference = None
+    LineChart = None
+    DataLabelList = None
+    Font = None
+    PatternFill = None
+    Alignment = None
+    Border = None
+    Side = None
+
+try:
+    import keyring
+    KEYRING_AVAILABLE = True
+except Exception:
+    keyring = None
+    KEYRING_AVAILABLE = False
+
+KEYRING_SERVICE = "AFMDW_Email"
+
+# ===== PATHS & DEFAULTS =====
+BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+
+REPORTS_DIR = r"C:\Monthly report" if sys.platform.startswith("win") else os.path.join(os.path.expanduser("~"), "Monthly report")
+BOOKINGS_DIR = r"C:\Afmdw bookings" if sys.platform.startswith("win") else os.path.join(os.path.expanduser("~"), "Afmdw bookings")
+
+RESOURCES_DIR = os.path.normpath(os.path.join(BOOKINGS_DIR, "resources"))
+LOGO_PATH = os.path.normpath(os.path.join(RESOURCES_DIR, "logo.png"))
+CERT_DIR = os.path.normpath(os.path.join(RESOURCES_DIR, "certificates"))
+
+# Ensure directories exist
+for d in (REPORTS_DIR, BOOKINGS_DIR, RESOURCES_DIR):
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+
+BOOKINGS_FILE = os.path.normpath(os.path.join(BOOKINGS_DIR, "bookings.json"))
+BOOKEDOUT_FILE = os.path.normpath(os.path.join(BOOKINGS_DIR, "booked_out_records.json"))
+USERS_FILE = os.path.normpath(os.path.join(BOOKINGS_DIR, "users.json"))
+EMAIL_CONFIG_FILE = os.path.normpath(os.path.join(BOOKINGS_DIR, "email_config.json"))
+SENT_MAIL_LOG = os.path.normpath(os.path.join(BOOKINGS_DIR, "sent_mail_log.json"))
+JOBCARDS_FILE = os.path.normpath(os.path.join(BOOKINGS_DIR, "jobcards.json"))
+JOBCARD_CATS_FILE = os.path.normpath(os.path.join(BOOKINGS_DIR, "jobcard_fault_categories.json"))
+SIGNATURES_DIR = os.path.normpath(os.path.join(BOOKINGS_DIR, "signatures"))
+os.makedirs(SIGNATURES_DIR, exist_ok=True)
+
+# Try to copy bundled resources if present
+try:
+    bundled_logo = os.path.join(BASE_DIR, "resources", "logo.png")
+    if os.path.exists(bundled_logo) and not os.path.exists(LOGO_PATH):
+        os.makedirs(os.path.dirname(LOGO_PATH), exist_ok=True)
+        shutil.copy2(bundled_logo, LOGO_PATH)
+except Exception:
+    pass
+
+# ===== CONSTANTS =====
+BEDS_PER_ROOMTYPE = {
+    "Rooivalk A-Class": 3,
+    "Impala Class-A": 3,
+    "Hercules B-Class": 4,
+    "Bosbok B-Class": 4,
+    "Puma B-Class": 4,
+    "Augusta B-Class": 4,
+    "Grippen C-Class": 9,
+    "Hawk C-Class": 9,
+    "Bucanneer": 12,
+    "Havard": 2,
+    "Mirage": 4,
+    "Bungalow": 48
+}
+
+ROOM_TO_CLASS = {
+    "Rooivalk A-Class": "A",
+    "Impala Class-A": "A",
+    "Hercules B-Class": "B",
+    "Bosbok B-Class": "B",
+    "Puma B-Class": "B",
+    "Augusta B-Class": "B",
+    "Grippen C-Class": "C",
+    "Hawk C-Class": "C",
+    "Bucanneer": "Other",
+    "Havard": "Other",
+    "Mirage": "Other",
+    "Bungalow": "Other"
+}
+
+TARIFFS = {
+    "normal": {
+        "A": {"with_meals": 170.0, "without": 160.0},
+        "B": {"with_meals": 148.0, "without": 138.0},
+        "C": {"with_meals": 117.0, "without": 107.0},
+        "Other": {"with_meals": 31.0, "without": 21.0}
+    },
+    "sport": {
+        "A": {"with_meals": 218.0, "without": 160.0},
+        "B": {"with_meals": 195.0, "without": 138.0},
+        "C": {"with_meals": 165.0, "without": 107.0},
+        "Other": {"with_meals": 21.0, "without": 21.0},
+        "standard": {"with_meals": 79.0, "without": 21.0}
+    }
+}
+
+SPOUSE_PER_DAY_WITH_MEALS = 31.0
+SPOUSE_PER_DAY_WITHOUT_MEALS = 21.0
+SPECIAL_REQUEST_PRICE_SPORT_GROUP = 58.0
+CARAVAN_STAND_PRICE = 113.0
+CASUAL_BREAKFAST_PRICE = 83.0
+
+# Updated Bungalow numbers (removed bungalow name)
+BUNGALOW_NUMBERS = [
+    "13A", "13B", "14A", "14B", "15A", "15B", "16A", "16B",
+    "17A", "17B", "18A", "18B", "19A", "19B", "20A", "20B"
+]
+
+DEFAULT_EMAIL_CONFIG = {
+    "incoming": {"host": "mail.afmdw.co.za", "port": 993, "use_ssl": True, "protocol": "imap"},
+    "outgoing": {"host": "mail.afmdw.co.za", "port": 465, "use_ssl": True, "auth_required": True},
+    "username": "domainadmin@afmdw.co.za",
+    "password": "",
+    "from_address": "domainadmin@afmdw.co.za",
+    "use_same_credentials_for_outgoing": True,
+    "notifications": {
+        "success": "Mail sent successfully to {recipient}",
+        "failure": "Mail send failed to {recipient}: {error}",
+        "bookout_window_days": 2
+    }
+}
+
+EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
+# ===== BOOKING MANAGER =====
+class BookingManager:
+    def __init__(self):
+        self.bookings = load_json(BOOKINGS_FILE, [])
+        self.booked_out = load_json(BOOKEDOUT_FILE, [])
+        self.users = load_json(USERS_FILE, {})
+        if not isinstance(self.users, dict):
+            self.users = {}
+
+        if "administrator" not in self.users:
+            salt_hex, hash_hex, iters = _make_salted_hash("Schalk@p1976")
+            self.users["administrator"] = {
+                "password_hash": hash_hex,
+                "password_salt": salt_hex,
+                "password_iterations": iters,
+                "fullname": "Administrator",
+                "require_password_change": True,
+                "is_admin": True
+            }
+            save_json(USERS_FILE, self.users)
+        else:
+            self._upgrade_legacy_users()
+
+        self.email_config = load_json(EMAIL_CONFIG_FILE, DEFAULT_EMAIL_CONFIG)
+
+    def _upgrade_legacy_users(self):
+        upgraded = False
+        for uname, urec in list(self.users.items()):
+            if not isinstance(urec, dict) or "password_hash" not in urec:
+                pwd = urec if isinstance(urec, str) else urec.get("password", "") if isinstance(urec, dict) else ""
+                salt_hex, hash_hex, iters = _make_salted_hash(pwd)
+                self.users[uname] = {
+                    "password_hash": hash_hex,
+                    "password_salt": salt_hex,
+                    "password_iterations": iters,
+                    "fullname": urec.get("fullname", uname) if isinstance(urec, dict) else uname,
+                    "require_password_change": False,
+                    "is_admin": uname == "administrator"
+                }
+                upgraded = True
+        if upgraded:
+            save_json(USERS_FILE, self.users)
+
+    def persist(self):
+        save_json(BOOKINGS_FILE, self.bookings)
+        save_json(BOOKEDOUT_FILE, self.booked_out)
+        save_json(USERS_FILE, self.users)
+        save_json(EMAIL_CONFIG_FILE, self.email_config)
+
+    # User management
+    def add_user(self, username: str, password: str, fullname: str = "", require_password_change: bool = False, is_admin: bool = False):
+        username = username.strip()
+        salt_hex, hash_hex, iters = _make_salted_hash(password or "")
+        self.users[username] = {
+            "password_hash": hash_hex,
+            "password_salt": salt_hex,
+            "password_iterations": iters,
+            "fullname": fullname or username,
+            "require_password_change": bool(require_password_change),
+            "is_admin": bool(is_admin)
+        }
+        save_json(USERS_FILE, self.users)
+        return True
+
+    def delete_user(self, username: str):
+        if username == "administrator":
+            raise ValueError("Cannot delete administrator")
+        if username in self.users:
+            del self.users[username]
+            save_json(USERS_FILE, self.users)
+            return True
+        return False
+
+    def set_user_password(self, username: str, new_password: str, require_password_change: bool = False):
+        username = username.strip()
+        salt_hex, hash_hex, iters = _make_salted_hash(new_password or "")
+        if username not in self.users:
+            self.users[username] = {
+                "password_hash": hash_hex,
+                "password_salt": salt_hex,
+                "password_iterations": iters,
+                "fullname": username,
+                "require_password_change": bool(require_password_change),
+                "is_admin": False
+            }
+        else:
+            self.users[username].update({
+                "password_hash": hash_hex,
+                "password_salt": salt_hex,
+                "password_iterations": iters,
+                "require_password_change": bool(require_password_change)
+            })
+        save_json(USERS_FILE, self.users)
+        return True
+
+    def verify_user_credentials(self, username: str, password: str) -> bool:
+        if not username or username not in self.users:
+            return False
+        u = self.users[username]
+        return _verify_password(password or "", u.get("password_salt"), u.get("password_hash"), u.get("password_iterations", 200_000))
+
+    def is_user_admin(self, username: str) -> bool:
+        return bool(self.users.get(username, {}).get("is_admin", False))
+
+    # Bookings CRUD
+    def add_booking(self, booking: dict):
+        b = booking.copy()
+        b["id"] = b.get("id") or str(uuid.uuid4())
+        b["created_at"] = b.get("created_at") or datetime.utcnow().isoformat()
+        if "attachments" in b and isinstance(b["attachments"], (list, tuple)):
+            b["attachments"] = list(b["attachments"])
+        else:
+            b["attachments"] = b.get("attachments", [])
+        self.bookings.append(b)
+        self.persist()
+        return b
+
+    def update_booking(self, booking_id: str, new_booking: dict):
+        for i, b in enumerate(self.bookings):
+            if b.get("id") == booking_id:
+                new_booking["id"] = booking_id
+                new_booking["created_at"] = b.get("created_at", datetime.utcnow().isoformat())
+                new_booking["updated_at"] = datetime.utcnow().isoformat()
+                if "attachments" in new_booking and isinstance(new_booking["attachments"], (list, tuple)):
+                    new_booking["attachments"] = list(new_booking["attachments"])
+                else:
+                    new_booking["attachments"] = new_booking.get("attachments", [])
+                self.bookings[i] = new_booking
+                self.persist()
+                return True
+        return False
+
+    def delete_booking(self, booking_id: str):
+        self.bookings = [b for b in self.bookings if b.get("id") != booking_id]
+        self.persist()
+
+    def bookout(self, booking_id: str, by_user: Optional[str] = None):
+        for i, b in enumerate(self.bookings):
+            if b.get("id") == booking_id:
+                rec = b.copy()
+                rec["booked_out_at"] = datetime.utcnow().isoformat()
+                rec["booked_out_by"] = by_user
+                rec["attachments"] = rec.get("attachments", [])
+                self.booked_out.append(rec)
+                del self.bookings[i]
+                self.persist()
+                return rec
+        return None
+
+    def find_by_name(self, name_query: str):
+        q = name_query.strip().lower()
+        return [b for b in self.bookings if q in (b.get("name", "").lower())]
+
+    def get_booking_by_id(self, booking_id: str):
+        for b in self.bookings:
+            if b.get("id") == booking_id:
+                return b
+        for b in self.booked_out:
+            if b.get("id") == booking_id:
+                return b
+        return None
+
+    def get_bookings_by_room_and_meals(self):
+        report = {room_type: {"with_meals": [], "without_meals": []} for room_type in BEDS_PER_ROOMTYPE.keys()}
+        for b in self.bookings:
+            room_type = b.get("room_type", "")
+            if room_type in report:
+                key = "with_meals" if b.get("meals", True) else "without_meals"
+                report[room_type][key].append(b)
+        return report
+
+    # Beds and availability
+    def _beds_for_booking(self, booking: dict):
+        if booking.get("room_type") == "Rooivalk A-Class":
+            return 2 if int(booking.get("occupants", 0) or 0) >= 3 else 1
+        return 1
+
+    def beds_available(self, room_type, date_from, date_to, exclude_booking_id: Optional[str] = None):
+        def to_date(d):
+            if isinstance(d, str):
+                return datetime.fromisoformat(d).date()
+            if isinstance(d, datetime):
+                return d.date()
+            return d
+        df = to_date(date_from)
+        dt = to_date(date_to)
+        total = BEDS_PER_ROOMTYPE.get(room_type, 0)
+        occupancy_by_day = {}
+        for b in self.bookings:
+            if exclude_booking_id and b.get("id") == exclude_booking_id:
+                continue
+            if b.get("room_type") != room_type:
+                continue
+            try:
+                b_from = to_date(b.get("from_date"))
+                b_to = to_date(b.get("to_date"))
+                start = max(df, b_from)
+                end = min(dt, b_to)
+                if start > end:
+                    continue
+                beds = self._beds_for_booking(b)
+                # Fixed: Calculate days properly (end - start gives nights)
+                days_span = (end - start).days
+                for n in range(days_span):
+                    day = (start + timedelta(days=n)).isoformat()
+                    occupancy_by_day[day] = occupancy_by_day.get(day, 0) + beds
+            except Exception:
+                continue
+        used = max(occupancy_by_day.values()) if occupancy_by_day else 0
+        return max(0, total - used)
+
+    def validate_occupants_against_beds(self, booking: dict, exclude_booking_id: Optional[str] = None) -> Tuple[bool, str]:
+        room_type = booking.get("room_type")
+        if not room_type:
+            return True, ""
+        occupants = int(booking.get("occupants", 0) or 0)
+        if occupants <= 0:
+            return True, ""
+        available_beds = self.beds_available(room_type, booking.get("from_date"), booking.get("to_date"), exclude_booking_id)
+        total_beds = BEDS_PER_ROOMTYPE.get(room_type, 0)
+        max_occupants_allowed = available_beds
+        if occupants > max_occupants_allowed:
+            booked_beds = total_beds - available_beds
+            return False, (
+                f"❌ EXCEEDING MAXIMUM CAPACITY!\n\n"
+                f"Room Class: {room_type}\n"
+                f"═══════════════════════════════════════\n\n"
+                f"📊 BED AVAILABILITY:\n"
+                f"  • Total Beds in Class:     {total_beds}\n"
+                f"  • Already Booked:          {booked_beds}\n"
+                f"  • Available Beds:          {available_beds}\n\n"
+                f"👥 OCCUPANT CAPACITY:\n"
+                f"  • Maximum Allowed:         {max_occupants_allowed} person(s)\n"
+                f"  • You are trying to book:  {occupants} person(s)\n"
+                f"  • Exceeds capacity by:     {occupants - max_occupants_allowed} person(s)\n\n"
+                f"⚠️ BOOKED QUANTITY = BEDS AVAILABLE\n\n"
+                f"Please reduce occupants to {max_occupants_allowed} or fewer,\n"
+                f"or select different dates when more beds are available."
+            )
+        return True, ""
+# ===== HELPERS =====
+def _normalize_addresses(addr):
+    if not addr:
+        return []
+    if isinstance(addr, (list, tuple)):
+        out = []
+        for a in addr:
+            if not a:
+                continue
+            if isinstance(a, str):
+                out.extend([s.strip() for s in a.split(",") if s.strip()])
+            else:
+                out.append(str(a))
+        return out
+    if isinstance(addr, str):
+        return [s.strip() for s in addr.split(",") if s.strip()]
+    return [str(addr)]
+
+def is_valid_email_address(addr: str) -> bool:
+    if not addr or not isinstance(addr, str):
+        return False
+    return EMAIL_REGEX.match(addr) is not None
+
+def load_json(path: str, default):
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return default
+    return default
+
+def save_json(path: str, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2, default=str)
+    try:
+        os.replace(tmp, path)
+    except Exception:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2, default=str)
+
+def _keyring_id(username: str, host: str) -> str:
+    username = (username or "").strip()
+    host = (host or "").strip()
+    return f"{username}@{host}" if username and host else username or host or "default"
+
+def keyring_set_password(username: str, host: str, password: str) -> bool:
+    if not KEYRING_AVAILABLE:
+        return False
+    try:
+        keyring.set_password(KEYRING_SERVICE, _keyring_id(username, host), password)
+        return True
+    except Exception:
+        return False
+
+def keyring_get_password(username: str, host: str) -> Optional[str]:
+    if not KEYRING_AVAILABLE:
+        return None
+    try:
+        return keyring.get_password(KEYRING_SERVICE, _keyring_id(username, host))
+    except Exception:
+        return None
+
+def _make_salted_hash(password: str, salt: Optional[bytes] = None, iterations: int = 200_000) -> Tuple[str, str, int]:
+    if salt is None:
+        salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", (password or "").encode("utf-8"), salt, iterations)
+    return salt.hex(), dk.hex(), iterations
+
+def _verify_password(password: str, salt_hex: str, hash_hex: str, iterations: int = 200_000) -> bool:
+    try:
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(hash_hex)
+        dk = hashlib.pbkdf2_hmac("sha256", (password or "").encode("utf-8"), salt, iterations)
+        return secrets.compare_digest(dk, expected)
+    except Exception:
+        return False
+
+def open_file(path: str):
+    try:
+        if sys.platform.startswith('darwin'):
+            subprocess.call(('open', path))
+        elif os.name == 'nt':
+            os.startfile(path)
+        elif os.name == 'posix':
+            subprocess.call(('xdg-open', path))
+        return True
+    except Exception:
+        return False
+
+def print_file(path: str):
+    try:
+        if os.name == 'nt':
+            try:
+                os.startfile(path, "print")
+                return True
+            except Exception:
+                return open_file(path)
+        else:
+            for cmd in (("lp", path), ("lpr", path)):
+                try:
+                    subprocess.run(cmd, check=True)
+                    return True
+                except Exception:
+                    continue
+            return open_file(path)
+    except Exception:
+        return False
+
+def append_sent_mail_log(entry: dict):
+    log = load_json(SENT_MAIL_LOG, [])
+    if not isinstance(log, list):
+        log = []
+    log.append(entry)
+    try:
+        if len(log) > 5000:
+            log = log[-5000:]
+    except Exception:
+        pass
+    save_json(SENT_MAIL_LOG, log)
+
+def send_email_smtp(config: dict, to_addrs, subject: str, body: str, attachments: list = None, cc=None, bcc=None, from_addr: Optional[str] = None) -> bool:
+    try:
+        outgoing = config.get("outgoing", {})
+        host = outgoing.get("host", "")
+        port = int(outgoing.get("port", 465))
+        use_ssl = bool(outgoing.get("use_ssl", True))
+        auth_required = bool(outgoing.get("auth_required", True))
+
+        username = config.get("username", "") or ""
+        password = config.get("password", "") or ""
+
+        if KEYRING_AVAILABLE and username:
+            kr_pwd = keyring_get_password(username, host)
+            if kr_pwd:
+                password = kr_pwd
+
+        to_list = _normalize_addresses(to_addrs)
+        cc_list = _normalize_addresses(cc)
+        bcc_list = _normalize_addresses(bcc)
+        all_recipients = to_list + cc_list + bcc_list
+
+        if not all_recipients:
+            raise ValueError("No recipients specified (To/Cc/Bcc)")
+
+        resolved_from = (from_addr or config.get("from_address") or username or "").strip()
+
+        msg = EmailMessage()
+        if resolved_from:
+            msg["From"] = resolved_from
+        if to_list:
+            msg["To"] = ", ".join(to_list)
+        if cc_list:
+            msg["Cc"] = ", ".join(cc_list)
+        msg["Subject"] = subject
+        msg.set_content(body)
+
+        if attachments:
+            for att_path in attachments:
+                if os.path.exists(att_path):
+                    with open(att_path, "rb") as f:
+                        data = f.read()
+                    maintype = "application"
+                    subtype = "octet-stream"
+                    msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=os.path.basename(att_path))
+
+        if use_ssl:
+            with smtplib.SMTP_SSL(host, port) as smtp:
+                if auth_required and username:
+                    smtp.login(username, password)
+                smtp.send_message(msg, from_addr=resolved_from or username, to_addrs=all_recipients)
+        else:
+            with smtplib.SMTP(host, port) as smtp:
+                smtp.starttls()
+                if auth_required and username:
+                    smtp.login(username, password)
+                smtp.send_message(msg, from_addr=resolved_from or username, to_addrs=all_recipients)
+        return True
+    except Exception as e:
+        print(f"Email failed: {e}")
+        return False
+
+def send_email_and_log(config: dict, from_addr: str, to_list: List[str], cc_list: List[str], bcc_list: List[str], subject: str, body: str, attachments: List[str], booking_id: Optional[str], sent_by: Optional[str]) -> Tuple[bool, Optional[str]]:
+    try:
+        success = send_email_smtp(config, to_list, subject, body, attachments=attachments, cc=cc_list, bcc=bcc_list, from_addr=from_addr)
+        error = ""
+        if not success:
+            error = "send_email_smtp returned False"
+    except Exception as e:
+        success = False
+        error = str(e)
+
+    entry = {
+        "id": str(uuid.uuid4()),
+        "timestamp": datetime.utcnow().isoformat(),
+        "booking_id": booking_id,
+        "from": from_addr,
+        "to": list(to_list or []),
+        "cc": list(cc_list or []),
+        "bcc": list(bcc_list or []),
+        "subject": subject,
+        "body_preview": (body or "")[:500],
+        "attachments": list(attachments or []),
+        "sent_by": sent_by,
+        "success": bool(success),
+        "error": error
+    }
+    try:
+        append_sent_mail_log(entry)
+    except Exception:
+        pass
+
+
+    return success, (error or None)
+# ===== BOOKING MANAGER =====
+class BookingManager:
+    def __init__(self):
+        self.bookings = load_json(BOOKINGS_FILE, [])
+        self.booked_out = load_json(BOOKEDOUT_FILE, [])
+        self.users = load_json(USERS_FILE, {})
+        if not isinstance(self.users, dict):
+            self.users = {}
+
+        if "administrator" not in self.users:
+            salt_hex, hash_hex, iters = _make_salted_hash("Schalk@p1976")
+            self.users["administrator"] = {
+                "password_hash": hash_hex,
+                "password_salt": salt_hex,
+                "password_iterations": iters,
+                "fullname": "Administrator",
+                "require_password_change": True,
+                "is_admin": True
+            }
+            save_json(USERS_FILE, self.users)
+        else:
+            self._upgrade_legacy_users()
+
+        self.email_config = load_json(EMAIL_CONFIG_FILE, DEFAULT_EMAIL_CONFIG)
+
+    def _upgrade_legacy_users(self):
+        upgraded = False
+        for uname, urec in list(self.users.items()):
+            if not isinstance(urec, dict) or "password_hash" not in urec:
+                pwd = urec if isinstance(urec, str) else urec.get("password", "") if isinstance(urec, dict) else ""
+                salt_hex, hash_hex, iters = _make_salted_hash(pwd)
+                self.users[uname] = {
+                    "password_hash": hash_hex,
+                    "password_salt": salt_hex,
+                    "password_iterations": iters,
+                    "fullname": urec.get("fullname", uname) if isinstance(urec, dict) else uname,
+                    "require_password_change": False,
+                    "is_admin": uname == "administrator"
+                }
+                upgraded = True
+        if upgraded:
+            save_json(USERS_FILE, self.users)
+
+    def persist(self):
+        save_json(BOOKINGS_FILE, self.bookings)
+        save_json(BOOKEDOUT_FILE, self.booked_out)
+        save_json(USERS_FILE, self.users)
+        save_json(EMAIL_CONFIG_FILE, self.email_config)
+
+    # User management
+    def add_user(self, username: str, password: str, fullname: str = "", require_password_change: bool = False, is_admin: bool = False):
+        username = username.strip()
+        salt_hex, hash_hex, iters = _make_salted_hash(password or "")
+        self.users[username] = {
+            "password_hash": hash_hex,
+            "password_salt": salt_hex,
+            "password_iterations": iters,
+            "fullname": fullname or username,
+            "require_password_change": bool(require_password_change),
+            "is_admin": bool(is_admin)
+        }
+        save_json(USERS_FILE, self.users)
+        return True
+
+    def delete_user(self, username: str):
+        if username == "administrator":
+            raise ValueError("Cannot delete administrator")
+        if username in self.users:
+            del self.users[username]
+            save_json(USERS_FILE, self.users)
+            return True
+        return False
+
+    def set_user_password(self, username: str, new_password: str, require_password_change: bool = False):
+        username = username.strip()
+        salt_hex, hash_hex, iters = _make_salted_hash(new_password or "")
+        if username not in self.users:
+            self.users[username] = {
+                "password_hash": hash_hex,
+                "password_salt": salt_hex,
+                "password_iterations": iters,
+                "fullname": username,
+                "require_password_change": bool(require_password_change),
+                "is_admin": False
+            }
+        else:
+            self.users[username].update({
+                "password_hash": hash_hex,
+                "password_salt": salt_hex,
+                "password_iterations": iters,
+                "require_password_change": bool(require_password_change)
+            })
+        save_json(USERS_FILE, self.users)
+        return True
+
+    def verify_user_credentials(self, username: str, password: str) -> bool:
+        if not username or username not in self.users:
+            return False
+        u = self.users[username]
+        return _verify_password(password or "", u.get("password_salt"), u.get("password_hash"), u.get("password_iterations", 200_000))
+
+    def is_user_admin(self, username: str) -> bool:
+        return bool(self.users.get(username, {}).get("is_admin", False))
+
+    # Bookings CRUD
+    def add_booking(self, booking: dict):
+        b = booking.copy()
+        b["id"] = b.get("id") or str(uuid.uuid4())
+        b["created_at"] = b.get("created_at") or datetime.utcnow().isoformat()
+        if "attachments" in b and isinstance(b["attachments"], (list, tuple)):
+            b["attachments"] = list(b["attachments"])
+        else:
+            b["attachments"] = b.get("attachments", [])
+        self.bookings.append(b)
+        self.persist()
+        return b
+
+    def update_booking(self, booking_id: str, new_booking: dict):
+        for i, b in enumerate(self.bookings):
+            if b.get("id") == booking_id:
+                new_booking["id"] = booking_id
+                new_booking["created_at"] = b.get("created_at", datetime.utcnow().isoformat())
+                new_booking["updated_at"] = datetime.utcnow().isoformat()
+                if "attachments" in new_booking and isinstance(new_booking["attachments"], (list, tuple)):
+                    new_booking["attachments"] = list(new_booking["attachments"])
+                else:
+                    new_booking["attachments"] = new_booking.get("attachments", [])
+                self.bookings[i] = new_booking
+                self.persist()
+                return True
+        return False
+
+    def delete_booking(self, booking_id: str):
+        self.bookings = [b for b in self.bookings if b.get("id") != booking_id]
+        self.persist()
+
+    def bookout(self, booking_id: str, by_user: Optional[str] = None):
+        for i, b in enumerate(self.bookings):
+            if b.get("id") == booking_id:
+                rec = b.copy()
+                rec["booked_out_at"] = datetime.utcnow().isoformat()
+                rec["booked_out_by"] = by_user
+                rec["attachments"] = rec.get("attachments", [])
+                self.booked_out.append(rec)
+                del self.bookings[i]
+                self.persist()
+                return rec
+        return None
+
+    def find_by_name(self, name_query: str):
+        q = name_query.strip().lower()
+        return [b for b in self.bookings if q in (b.get("name", "").lower())]
+
+    def get_booking_by_id(self, booking_id: str):
+        for b in self.bookings:
+            if b.get("id") == booking_id:
+                return b
+        for b in self.booked_out:
+            if b.get("id") == booking_id:
+                return b
+        return None
+
+    def get_bookings_by_room_and_meals(self):
+        report = {room_type: {"with_meals": [], "without_meals": []} for room_type in BEDS_PER_ROOMTYPE.keys()}
+        for b in self.bookings:
+            room_type = b.get("room_type", "")
+            if room_type in report:
+                key = "with_meals" if b.get("meals", True) else "without_meals"
+                report[room_type][key].append(b)
+        return report
+
+    # Beds and availability
+    def _beds_for_booking(self, booking: dict):
+        if booking.get("room_type") == "Rooivalk A-Class":
+            return 2 if int(booking.get("occupants", 0) or 0) >= 3 else 1
+        return 1
+
+    def beds_available(self, room_type, date_from, date_to, exclude_booking_id: Optional[str] = None):
+        def to_date(d):
+            if isinstance(d, str):
+                return datetime.fromisoformat(d).date()
+            if isinstance(d, datetime):
+                return d.date()
+            return d
+        df = to_date(date_from)
+        dt = to_date(date_to)
+        total = BEDS_PER_ROOMTYPE.get(room_type, 0)
+        occupancy_by_day = {}
+        for b in self.bookings:
+            if exclude_booking_id and b.get("id") == exclude_booking_id:
+                continue
+            if b.get("room_type") != room_type:
+                continue
+            try:
+                b_from = to_date(b.get("from_date"))
+                b_to = to_date(b.get("to_date"))
+                start = max(df, b_from)
+                end = min(dt, b_to)
+                if start > end:
+                    continue
+                beds = self._beds_for_booking(b)
+                # Fixed: Calculate days properly (end - start gives nights)
+                days_span = (end - start).days
+                for n in range(days_span):
+                    day = (start + timedelta(days=n)).isoformat()
+                    occupancy_by_day[day] = occupancy_by_day.get(day, 0) + beds
+            except Exception:
+                continue
+        used = max(occupancy_by_day.values()) if occupancy_by_day else 0
+        return max(0, total - used)
+
+    def validate_occupants_against_beds(self, booking: dict, exclude_booking_id: Optional[str] = None) -> Tuple[bool, str]:
+        room_type = booking.get("room_type")
+        if not room_type:
+            return True, ""
+        occupants = int(booking.get("occupants", 0) or 0)
+        if occupants <= 0:
+            return True, ""
+        available_beds = self.beds_available(room_type, booking.get("from_date"), booking.get("to_date"), exclude_booking_id)
+        total_beds = BEDS_PER_ROOMTYPE.get(room_type, 0)
+        max_occupants_allowed = available_beds
+        if occupants > max_occupants_allowed:
+            booked_beds = total_beds - available_beds
+            return False, (
+                f"❌ EXCEEDING MAXIMUM CAPACITY!\n\n"
+                f"Room Class: {room_type}\n"
+                f"═══════════════════════════════════════\n\n"
+                f"📊 BED AVAILABILITY:\n"
+                f"  • Total Beds in Class:     {total_beds}\n"
+                f"  • Already Booked:          {booked_beds}\n"
+                f"  • Available Beds:          {available_beds}\n\n"
+                f"👥 OCCUPANT CAPACITY:\n"
+                f"  • Maximum Allowed:         {max_occupants_allowed} person(s)\n"
+                f"  • You are trying to book:  {occupants} person(s)\n"
+                f"  • Exceeds capacity by:     {occupants - max_occupants_allowed} person(s)\n\n"
+                f"⚠️ BOOKED QUANTITY = BEDS AVAILABLE\n\n"
+                f"Please reduce occupants to {max_occupants_allowed} or fewer,\n"
+                f"or select different dates when more beds are available."
+            )
+        return True, ""
+    # Tariffs & charges
+    def get_tariff_for_booking(self, booking: dict):
+        context = booking.get("context", "normal")
+        room = booking.get("room_type")
+        cls = ROOM_TO_CLASS.get(room, "Other")
+        meals_flag = booking.get("meals", True)
+        if booking.get("special_request") == "Tented accommodation":
+            return {"per_person": 0.0, "used_context": "tented"}
+        if context == "sport" and booking.get("sport_standard"):
+            entry = TARIFFS["sport"].get("standard")
+            if entry:
+                rate = entry["with_meals"] if meals_flag else entry["without"]
+                return {"per_person": rate, "used_context": "sport-standard"}
+        tset = TARIFFS.get(context, TARIFFS["normal"]).get(cls, TARIFFS.get(context, TARIFFS["normal"]).get("Other"))
+        rate = tset["with_meals"] if meals_flag else tset["without"]
+        return {"per_person": rate, "used_context": context}
+
+    def compute_charge(self, booking: dict):
+        def to_date(d):
+            if isinstance(d, str):
+                return datetime.fromisoformat(d).date()
+            if isinstance(d, datetime):
+                return d.date()
+            return d
+        df = to_date(booking.get("from_date")) if booking.get("from_date") else date.today()
+        dt = to_date(booking.get("to_date")) if booking.get("to_date") else df
+        
+        # FIXED: Calculate days properly
+        # For a booking from 20/02/2026 to 21/02/2026, that's 1 night/day
+        # Formula: (to_date - from_date).days gives the number of nights
+        days = max(1, (dt - df).days)
+        
+        occ = int(booking.get("occupants", 0) or 0)
+        spouse = bool(booking.get("spouse", False))
+        special = booking.get("special_request", "")
+        context = booking.get("context", "normal")
+        tariff_info = self.get_tariff_for_booking(booking)
+        per_person_per_day = float(tariff_info["per_person"])
+        special_per_person_extra = 0.0
+        special_per_booking_per_day = 0.0
+        sport_charge_mode = None
+        if special == "Sport groups":
+            if booking.get("sport_standard"):
+                special_per_booking_per_day = SPECIAL_REQUEST_PRICE_SPORT_GROUP
+                sport_charge_mode = "per_group"
+            elif context == "normal":
+                special_per_person_extra = SPECIAL_REQUEST_PRICE_SPORT_GROUP
+                sport_charge_mode = "per_person"
+        elif special == "Caravan Stand":
+            special_per_booking_per_day = CARAVAN_STAND_PRICE
+        elif special == "Tented accommodation":
+            per_person_per_day = 0.0
+        spouse_per_day = 0.0
+        if spouse:
+            spouse_meals_option = booking.get("spouse_meals_option", "with_meals")
+            spouse_per_day = SPOUSE_PER_DAY_WITH_MEALS if spouse_meals_option == "with_meals" else SPOUSE_PER_DAY_WITHOUT_MEALS
+        # Casual breakfast
+        casual_breakfast_flag = bool(booking.get("casual_breakfast", False))
+        casual_breakfast_per_person = CASUAL_BREAKFAST_PRICE if casual_breakfast_flag else 0.0
+        occupants_total_per_day = (per_person_per_day + special_per_person_extra + casual_breakfast_per_person) * occ
+        spouse_total_per_day = spouse_per_day if spouse else 0.0
+        diet_recipients = occ + (1 if spouse and booking.get("diet_include_spouse", False) else 0)
+        diet_total_per_day = float(booking.get("diet_price", 0.0)) * diet_recipients if booking.get("diet_selected", False) else 0.0
+        total_per_day = occupants_total_per_day + spouse_total_per_day + diet_total_per_day + special_per_booking_per_day
+        total_stay = total_per_day * days
+        beds_used = 2 if booking.get("room_type") == "Rooivalk A-Class" and occ >= 3 else 1
+        return {
+            "days": days,
+            "per_person_per_day": per_person_per_day,
+            "special_per_person_extra": special_per_person_extra,
+            "special_per_booking_per_day": special_per_booking_per_day,
+            "occupants_total_per_day": occupants_total_per_day,
+            "spouse_per_day": spouse_per_day,
+            "spouse_total_per_day": spouse_total_per_day,
+            "diet_recipients": diet_recipients,
+            "diet_total_per_day": diet_total_per_day,
+            "casual_breakfast_per_person": casual_breakfast_per_person,
+            "total_per_day": total_per_day,
+            "total_stay": total_stay,
+            "beds_used": beds_used,
+            "tariff_context": tariff_info.get("used_context", ""),
+            "sport_charge_mode": sport_charge_mode
+        }
+    # Export / Import
+    def export_bookings_csv(self, path: str):
+        keys = [
+            "id", "name", "force_no", "authority_number", "unit", "rank",
+            "phone", "email", "room_type", "bungalow_number",
+            "from_date", "to_date", "occupants", "spouse", "spouse_meals_option",
+            "meals", "context", "special_request", "sport_standard",
+            "diet_selected", "diet_price", "diet_include_spouse", "casual_breakfast",
+            "attachments", "created_at"
+        ]
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow([k.replace("_", " ").title() for k in keys])
+            for b in self.bookings:
+                attachments_cell = ";".join(b.get("attachments", [])) if b.get("attachments") else ""
+                row = []
+                for k in keys:
+                    if k == "attachments":
+                        row.append(attachments_cell)
+                    else:
+                        row.append(b.get(k, ""))
+                writer.writerow(row)
+
+    def export_bookings_excel(self, path: str):
+        if not Workbook:
+            raise RuntimeError("openpyxl not installed")
+        wb = Workbook()
+        ws = wb.active
+        headers = [
+            "ID", "Name", "Force No", "Authority Number", "Unit", "Rank",
+            "Phone", "Email", "Room Type", "Bungalow Number",
+            "From Date", "To Date", "Occupants", "Spouse", "Spouse Meals Option",
+            "Meals", "Context", "Special Request", "Sport Standard",
+            "Diet Selected", "Diet Price", "Diet Include Spouse", "Casual Breakfast",
+            "Attachments", "Created At"
+        ]
+        ws.append(headers)
+        for b in self.bookings:
+            attachments_cell = ";".join(b.get("attachments", [])) if b.get("attachments") else ""
+            ws.append([
+                b.get("id", ""), b.get("name", ""), b.get("force_no", ""), b.get("authority_number", ""),
+                b.get("unit", ""), b.get("rank", ""), b.get("phone", ""), b.get("email", ""),
+                b.get("room_type", ""), b.get("bungalow_number", ""),
+                b.get("from_date", ""), b.get("to_date", ""), b.get("occupants", ""), b.get("spouse", ""),
+                b.get("spouse_meals_option", ""), b.get("meals", ""), b.get("context", ""),
+                b.get("special_request", ""), b.get("sport_standard", ""), b.get("diet_selected", ""),
+                b.get("diet_price", ""), b.get("diet_include_spouse", ""), b.get("casual_breakfast", False),
+                attachments_cell, b.get("created_at", "")
+            ])
+        wb.save(path)
+
+    def import_bookings_from_csv(self, path: str) -> Tuple[int, int]:
+        success, errors = 0, 0
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    try:
+                        attachments_raw = row.get("Attachments") or row.get("attachments") or ""
+                        attachments = [p for p in attachments_raw.split(";") if p.strip()] if attachments_raw else []
+                        occupants = row.get("Occupants") or row.get("occupants") or "1"
+                        try:
+                            occupants_val = int(float(occupants))
+                        except Exception:
+                            occupants_val = 1
+                        spouse_val = (str(row.get("Spouse") or row.get("spouse") or "False").strip().lower() == "true")
+                        sport_standard_val = (str(row.get("Sport Standard") or row.get("sport_standard") or "False").strip().lower() == "true")
+                        diet_selected_val = (str(row.get("Diet Selected") or row.get("diet_selected") or "False").strip().lower() == "true")
+                        try:
+                            diet_price_val = float(row.get("Diet Price") or row.get("diet_price") or 0.0)
+                        except Exception:
+                            diet_price_val = 0.0
+                        diet_include_spouse_val = (str(row.get("Diet Include Spouse") or row.get("diet_include_spouse") or "False").strip().lower() == "true")
+                        casual_breakfast_val = (str(row.get("Casual Breakfast") or row.get("casual_breakfast") or "False").strip().lower() == "true")
+                        booking = {
+                            "name": (row.get("Name") or row.get("name") or "").strip(),
+                            "force_no": (row.get("Force No") or row.get("force_no") or "").strip(),
+                            "authority_number": (row.get("Authority Number") or row.get("authority_number") or "").strip(),
+                            "unit": (row.get("Unit") or row.get("unit") or "").strip(),
+                            "rank": (row.get("Rank") or row.get("rank") or "").strip(),
+                            "phone": (row.get("Phone") or row.get("phone") or "").strip(),
+                            "email": (row.get("Email") or row.get("email") or "").strip(),
+                            "room_type": (row.get("Room Type") or row.get("room_type") or "").strip(),
+                            "bungalow_number": (row.get("Bungalow Number") or row.get("bungalow_number") or "").strip(),
+                            "from_date": (row.get("From Date") or row.get("from_date") or "").strip(),
+                            "to_date": (row.get("To Date") or row.get("to_date") or "").strip(),
+                            "occupants": occupants_val,
+                            "spouse": spouse_val,
+                            "spouse_meals_option": row.get("Spouse Meals Option", row.get("spouse_meals_option", "with_meals")),
+                            "meals": str(row.get("Meals") or row.get("meals") or "True").strip().lower() == "true",
+                            "context": (row.get("Context") or row.get("context") or "normal").strip(),
+                            "special_request": (row.get("Special Request") or row.get("special_request") or "").strip(),
+                            "sport_standard": sport_standard_val,
+                            "diet_selected": diet_selected_val,
+                            "diet_price": diet_price_val,
+                            "diet_include_spouse": diet_include_spouse_val,
+                            "casual_breakfast": casual_breakfast_val,
+                            "attachments": attachments,
+                            "created_by": row.get("Created By") or row.get("created_by") or ""
+                        }
+                        self.add_booking(booking)
+                        success += 1
+                    except Exception:
+                        errors += 1
+        except Exception:
+            return 0, 0
+        return success, errors
+
+    def get_all_room_availability(self, date_from, date_to):
+        availability = {}
+        for room_type, total_beds in BEDS_PER_ROOMTYPE.items():
+            avail = self.beds_available(room_type, date_from, date_to)
+            availability[room_type] = {"total": total_beds, "available": avail, "booked": total_beds - avail}
+        return availability
+
+    def generate_monthly_report(self, year: int, month: int, output_dir: str):
+        """
+        Generates a monthly bookings report into output_dir.
+        Uses openpyxl when available; otherwise falls back to CSV.
+        Returns the path to the generated file.
+        """
+        relevant = []
+        all_bookings = []
+        all_bookings.extend(self.bookings or [])
+        all_bookings.extend(self.booked_out or [])
+
+        for b in all_bookings:
+            try:
+                fd = datetime.fromisoformat(b.get("from_date", "")).date()
+                td = datetime.fromisoformat(b.get("to_date", "")).date()
+                if (fd.year == year and fd.month == month) or (td.year == year and td.month == month):
+                    relevant.append(b)
+            except Exception:
+                pass
+
+        bookings_by_room = {room_type: [b for b in relevant if b.get("room_type") == room_type] for room_type in BEDS_PER_ROOMTYPE.keys()}
+
+        os.makedirs(output_dir, exist_ok=True)
+
+        # If openpyxl is unavailable, fallback to CSV summary
+        if not Workbook:
+            csv_path = os.path.join(output_dir, f"report_{year}_{month:02d}.csv")
+            try:
+                with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(["Room Type", "Name", "From Date", "To Date", "Days", "Occupants", "Context", "Total Charge"])
+                    for room_type, bookings_list in bookings_by_room.items():
+                        for booking in bookings_list:
+                            charge = self.compute_charge(booking)
+                            writer.writerow([room_type, booking.get("name",""), booking.get("from_date",""), booking.get("to_date",""), charge["days"], booking.get("occupants",0), booking.get("context","normal"), f"{charge['total_stay']:.2f}"])
+                return csv_path
+            except Exception as e:
+                raise RuntimeError(f"Failed to generate CSV fallback report: {e}")
+
+        # openpyxl path
+        wb = Workbook()
+        try:
+            wb.remove(wb.active)
+        except Exception:
+            pass
+
+        header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid") if PatternFill else None
+        header_font = Font(bold=True, color="FFFFFF", size=12) if Font else None
+        title_font = Font(bold=True, size=14, color="1F4E78") if Font else None
+        total_fill = PatternFill(start_color="FFC000", end_color="FFC000", fill_type="solid") if PatternFill else None
+        total_font = Font(bold=True, size=12) if Font else None
+        border = None
+        if Border and Side:
+            border = Border(left=Side(style='thin'), right=Side(style='thin'), top=Side(style='thin'), bottom=Side(style='thin'))
+
+        revenue_summary = {}
+
+        for room_type, bookings_list in bookings_by_room.items():
+            if not bookings_list:
+                continue
+
+            sheet_name = room_type[:31]
+            ws = wb.create_sheet(title=sheet_name)
+            ws.merge_cells('A1:G1')
+            title_cell = ws['A1']
+            title_cell.value = f"{room_type} - {year}/{month:02d}"
+            if title_font:
+                title_cell.font = title_font
+            if Alignment:
+                title_cell.alignment = Alignment(horizontal='center', vertical='center')
+            ws.row_dimensions[1].height = 25
+
+            headers = ["Name", "From Date", "To Date", "Days", "Occupants", "Context", "Total Charge"]
+            ws.append([])
+            ws.append(headers)
+
+            for col_num, header in enumerate(headers, 1):
+                cell = ws.cell(row=3, column=col_num)
+                if header_font:
+                    cell.font = header_font
+                if header_fill:
+                    cell.fill = header_fill
+                if Alignment:
+                    cell.alignment = Alignment(horizontal='center', vertical='center')
+                if border:
+                    cell.border = border
+
+            room_total = 0.0
+            row_num = 4
+
+            for booking in bookings_list:
+                charge = self.compute_charge(booking)
+                ws.append([
+                    booking.get("name", ""),
+                    booking.get("from_date", ""),
+                    booking.get("to_date", ""),
+                    charge["days"],
+                    booking.get("occupants", 0),
+                    booking.get("context", "normal").title(),
+                    charge["total_stay"]
+                ])
+                ws.cell(row=row_num, column=7).number_format = 'R #,##0.00'
+                if border:
+                    for col in range(1, 8):
+                        ws.cell(row=row_num, column=col).border = border
+                room_total += charge["total_stay"]
+                row_num += 1
+
+            ws.append([])
+            total_row = row_num + 1
+            ws.merge_cells(f'A{total_row}:F{total_row}')
+            total_label = ws.cell(row=total_row, column=1)
+            total_label.value = f"Total Revenue - {room_type}"
+            if total_font:
+                total_label.font = total_font
+            if total_fill:
+                total_label.fill = total_fill
+            if Alignment:
+                total_label.alignment = Alignment(horizontal='right', vertical='center')
+
+            total_value = ws.cell(row=total_row, column=7)
+            total_value.value = room_total
+            if total_font:
+                total_value.font = total_font
+            if total_fill:
+                total_value.fill = total_fill
+            total_value.number_format = 'R #,##0.00'
+
+            if border:
+                for col in range(1, 8):
+                    ws.cell(row=total_row, column=col).border = border
+
+            ws.column_dimensions['A'].width = 25
+            ws.column_dimensions['B'].width = 12
+            ws.column_dimensions['C'].width = 12
+            ws.column_dimensions['D'].width = 8
+            ws.column_dimensions['E'].width = 10
+            ws.column_dimensions['F'].width = 10
+            ws.column_dimensions['G'].width = 15
+
+            revenue_summary[room_type] = {
+                'revenue': room_total,
+                'bookings': len(bookings_list),
+                'total_days': sum(self.compute_charge(b)["days"] for b in bookings_list),
+                'total_occupants': sum(b.get("occupants", 0) for b in bookings_list)
+            }
+
+            if BarChart and len(bookings_list) > 0:
+                try:
+                    chart = BarChart()
+                    chart.type = "col"
+                    chart.style = 10
+                    chart.title = f"{room_type} - Revenue"
+                    chart.y_axis.title = 'Revenue (R)'
+                    chart.x_axis.title = 'Guest'
+                    data_ref = Reference(ws, min_col=7, min_row=3, max_row=row_num - 1)
+                    cats = Reference(ws, min_col=1, min_row=4, max_row=row_num - 1)
+                    chart.add_data(data_ref, titles_from_data=True)
+                    chart.set_categories(cats)
+                    chart.height = 10
+                    chart.width = 20
+                    ws.add_chart(chart, "I3")
+                except Exception:
+                    pass
+
+        ws_summary = wb.create_sheet(title="Combined Revenue", index=0)
+        ws_summary.merge_cells('A1:F1')
+        title_cell = ws_summary['A1']
+        title_cell.value = f"AFMDW Monthly Revenue Report - {year}/{month:02d}"
+        if Font:
+            title_cell.font = Font(bold=True, size=16, color="1F4E78")
+        if Alignment:
+            title_cell.alignment = Alignment(horizontal='center', vertical='center')
+        ws_summary.row_dimensions[1].height = 30
+
+        ws_summary.append([])
+        ws_summary.append(["Report Date:", datetime.now().strftime("%Y-%m-%d %H:%M")])
+        ws_summary.append(["Period:", f"{year}-{month:02d}"])
+        ws_summary.append(["Total Bookings:", sum(data['bookings'] for data in revenue_summary.values())])
+        ws_summary.append([])
+        ws_summary.append(["Room Type", "Bookings", "Total Days", "Total Occupants", "Revenue", "% of Total"])
+
+        header_row = 7
+        for col_num in range(1, 7):
+            cell = ws_summary.cell(row=header_row, column=col_num)
+            if header_font:
+                cell.font = header_font
+            if header_fill:
+                cell.fill = header_fill
+            if Alignment:
+                cell.alignment = Alignment(horizontal='center', vertical='center')
+            if border:
+                cell.border = border
+
+        total_revenue = sum(data['revenue'] for data in revenue_summary.values())
+        row_num = header_row + 1
+
+        for room_type, data in sorted(revenue_summary.items(), key=lambda x: x[1]['revenue'], reverse=True):
+            percentage = (data['revenue'] / total_revenue * 100) if total_revenue > 0 else 0
+            ws_summary.append([
+                room_type,
+                data['bookings'],
+                data['total_days'],
+                data['total_occupants'],
+                data['revenue'],
+                percentage
+            ])
+            ws_summary.cell(row=row_num, column=5).number_format = 'R #,##0.00'
+            ws_summary.cell(row=row_num, column=6).number_format = '0.00"%"'
+            if border:
+                for col in range(1, 7):
+                    ws_summary.cell(row=row_num, column=col).border = border
+            row_num += 1
+
+        ws_summary.append([])
+        total_row = row_num + 1
+        ws_summary.merge_cells(f'A{total_row}:D{total_row}')
+        total_label = ws_summary.cell(row=total_row, column=1)
+        total_label.value = "GRAND TOTAL"
+        if Font:
+            total_label.font = Font(bold=True, size=14, color="FFFFFF")
+        if PatternFill:
+            total_label.fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+        if Alignment:
+            total_label.alignment = Alignment(horizontal='right', vertical='center')
+
+        total_value = ws_summary.cell(row=total_row, column=5)
+        total_value.value = total_revenue
+        if Font:
+            total_value.font = Font(bold=True, size=14, color="FFFFFF")
+        if PatternFill:
+            total_value.fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+        total_value.number_format = 'R #,##0.00'
+
+        pct_cell = ws_summary.cell(row=total_row, column=6)
+        pct_cell.value = "100.00%"
+        if Font:
+            pct_cell.font = Font(bold=True, size=14, color="FFFFFF")
+        if PatternFill:
+            pct_cell.fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+
+        if border:
+            for col in range(1, 7):
+                ws_summary.cell(row=total_row, column=col).border = border
+
+        ws_summary.column_dimensions['A'].width = 25
+        ws_summary.column_dimensions['B'].width = 12
+        ws_summary.column_dimensions['C'].width = 12
+        ws_summary.column_dimensions['D'].width = 15
+        ws_summary.column_dimensions['E'].width = 15
+        ws_summary.column_dimensions['F'].width = 12
+
+        filepath = os.path.join(output_dir, f"report_{year}_{month:02d}.xlsx")
+        wb.save(filepath)
+        return filepath
+# ===== PDF GENERATION =====
+def generate_booking_pdf_form(booking: dict, charge_info: dict, output_path: str):
+    """
+    Generates a booking PDF using reportlab.
+    Caller decides output_path (we save to BOOKINGS_DIR in the GUI).
+    """
+    if not pdf_canvas:
+        raise RuntimeError("reportlab not installed")
+    c = pdf_canvas.Canvas(output_path, pagesize=A4)
+    width, height = A4
+    if os.path.exists(LOGO_PATH) and ImageReader:
+        try:
+            c.drawImage(ImageReader(LOGO_PATH), width - 100, height - 80, width=80, height=60, preserveAspectRatio=True, mask='auto')
+        except Exception:
+            pass
+    c.setFont("Helvetica-Bold", 16)
+    c.drawString(50, height - 50, "AFMDW Accommodation Booking Confirmation")
+    y = height - 100
+    c.setFont("Helvetica", 12)
+    for label, key in [("Name", "name"), ("Force No", "force_no"), ("Authority No", "authority_number"),
+                       ("Unit", "unit"), ("Rank", "rank"), ("Phone", "phone"), ("Email", "email")]:
+        c.drawString(50, y, f"{label}: {booking.get(key, '')}")
+        y -= 20
+    y -= 10
+    c.setFont("Helvetica-Bold", 12)
+    c.drawString(50, y, "Booking Details")
+    y -= 20
+    c.setFont("Helvetica", 12)
+    c.drawString(50, y, f"Room Type: {booking.get('room_type', '')}")
+    y -= 20
+    if booking.get('room_type') == 'Bungalow':
+        c.drawString(50, y, f"Bungalow Number: {booking.get('bungalow_number', 'N/A')}")
+        y -= 20
+    for label, key in [("From", "from_date"), ("To", "to_date")]:
+        c.drawString(50, y, f"{label}: {booking.get(key, '')}")
+        y -= 20
+    c.drawString(50, y, f"Days: {charge_info.get('days', 0)}")
+    y -= 20
+    c.drawString(50, y, f"Occupants: {booking.get('occupants', 0)}")
+    y -= 20
+    c.drawString(50, y, f"Spouse: {'Yes' if booking.get('spouse', False) else 'No'}")
+    y -= 20
+    if booking.get('spouse', False):
+        meals_text = "Spouse with meals (R31/day)" if booking.get('spouse_meals_option') == "with_meals" else "Spouse without meals (R21/day)"
+        c.drawString(50, y, f"Spouse Meals: {meals_text}")
+        y -= 20
+    if booking.get("casual_breakfast", False):
+        c.drawString(50, y, f"Casual breakfast only: R{CASUAL_BREAKFAST_PRICE:.2f}/person/day")
+        y -= 20
+    c.drawString(50, y, f"Meals: {'Yes' if booking.get('meals', True) else 'No'}")
+    y -= 20
+    c.drawString(50, y, f"Context: {booking.get('context', 'normal').title()}")
+    y -= 30
+    c.setFont("Helvetica-Bold", 12)
+    c.drawString(50, y, "Charges")
+    y -= 20
+    c.setFont("Helvetica", 12)
+    c.drawString(50, y, f"Per person per day (base): R{charge_info.get('per_person_per_day', 0):.2f}")
+    y -= 20
+    if charge_info.get('casual_breakfast_per_person', 0) > 0:
+        c.drawString(50, y, f"Casual breakfast per person/day: R{charge_info.get('casual_breakfast_per_person', 0):.2f}")
+        y -= 20
+    if charge_info.get('sport_charge_mode'):
+        mode_text = "per group" if charge_info['sport_charge_mode'] == 'per_group' else "per person"
+        rate = charge_info.get('special_per_booking_per_day' if charge_info['sport_charge_mode'] == 'per_group' else 'special_per_person_extra', 0)
+        c.drawString(50, y, f"Sport Standard Rate ({mode_text}): R{rate:.2f}/day")
+        y -= 20
+    if booking.get('spouse', False):
+        c.drawString(50, y, f"Spouse per day: R{charge_info.get('spouse_per_day', 0):.2f}")
+        y -= 20
+    if charge_info.get('diet_total_per_day', 0) > 0:
+        c.drawString(50, y, f"Diet per day (x{charge_info.get('diet_recipients', 0)}): R{charge_info.get('diet_total_per_day', 0):.2f}")
+        y -= 20
+    c.setFont("Helvetica-Bold", 14)
+    c.drawString(50, y, f"Total: R{charge_info.get('total_stay', 0):.2f}")
+    c.save()
+
+def generate_jobcard_pdf(jobcard: dict, output_path: str):
+    """
+    Generate a jobcard PDF. Used by jobcard UI Open PDF / Print.
+    """
+    if not pdf_canvas:
+        raise RuntimeError("reportlab not installed")
+    c = pdf_canvas.Canvas(output_path, pagesize=A4)
+    width, height = A4
+    if os.path.exists(LOGO_PATH) and ImageReader:
+        try:
+            c.drawImage(ImageReader(LOGO_PATH), width - 100, height - 80, width=80, height=60, preserveAspectRatio=True, mask='auto')
+        except Exception:
+            pass
+    c.setFont("Helvetica-Bold", 16)
+    c.drawString(50, height - 50, f"Jobcard: {jobcard.get('jobcard_number','')}")
+    y = height - 90
+    c.setFont("Helvetica", 11)
+    lines = [
+        f"Room: {jobcard.get('room_type','')}",
+        f"Created: {jobcard.get('created_at','')}",
+        f"Closed: {jobcard.get('closed_at','')}",
+        f"Due Date: {jobcard.get('due_date','')}",
+        f"Reignited: {'Yes' if jobcard.get('reignited') else 'No'}",
+        f"Reignited By: {jobcard.get('reignited_by_name','')}"
+    ]
+    for line in lines:
+        c.drawString(50, y, line)
+        y -= 16
+    y -= 8
+    c.drawString(50, y, "Fault Category:")
+    y -= 16
+    c.drawString(60, y, jobcard.get("fault_category",""))
+    y -= 22
+    c.drawString(50, y, "Fault Description:")
+    y -= 16
+    text = jobcard.get("fault_description","")
+    for paragraph in text.splitlines():
+        for chunk in [paragraph[i:i+90] for i in range(0, len(paragraph), 90)]:
+            c.drawString(60, y, chunk)
+            y -= 14
+            if y < 60:
+                c.showPage()
+                y = height - 60
+    y -= 10
+    c.drawString(50, y, "Recipient:")
+    y -= 16
+    c.drawString(60, y, f"Name: {jobcard.get('recipient_name','')}")
+    y -= 14
+    c.drawString(60, y, f"Force No: {jobcard.get('recipient_force_no','')}")
+    y -= 14
+    c.drawString(60, y, f"Rank: {jobcard.get('recipient_rank','')}")
+    y -= 30
+    c.drawString(50, y, f"Signed off: {'Yes' if jobcard.get('signed_off') else 'No'}   Signed off by: {jobcard.get('signed_off_by','')}")
+    c.save()
+# ===== Jobcard Manager & UI =====
+class JobcardManager:
+    def __init__(self, data_dir: str = BOOKINGS_DIR, report_dir: str = REPORTS_DIR):
+        self.data_dir = os.path.abspath(data_dir)
+        os.makedirs(self.data_dir, exist_ok=True)
+        self.jobcards_path = os.path.join(self.data_dir, os.path.basename(JOBCARDS_FILE))
+        self.categories_path = os.path.join(self.data_dir, os.path.basename(JOBCARD_CATS_FILE))
+        self.jobcards = load_json(self.jobcards_path, [])
+        self.fault_categories = load_json(self.categories_path, ["Electrical", "Plumbing", "HVAC", "Carpentry", "Other"])
+        self.report_dir = report_dir or REPORTS_DIR
+        os.makedirs(self.report_dir, exist_ok=True)
+
+    def _save(self, path: str, obj):
+        save_json(path, obj)
+
+    def persist(self):
+        self._save(self.jobcards_path, self.jobcards)
+        self._save(self.categories_path, self.fault_categories)
+
+    def _next_jobcard_number(self) -> str:
+        yy = datetime.now().year % 100
+        yy_s = f"{yy:02d}"
+        max_seq = 0
+        pattern = re.compile(r"^AFMDW/(\d{1,})/(\d{2})$")
+        for jc in self.jobcards:
+            num = (jc.get("jobcard_number") or "").strip()
+            m = pattern.match(num)
+            if m:
+                try:
+                    seq = int(m.group(1))
+                    year = m.group(2)
+                    if year == yy_s and seq > max_seq:
+                        max_seq = seq
+                except Exception:
+                    continue
+        next_seq = max_seq + 1
+        return f"AFMDW/{next_seq:04d}/{yy_s}"
+
+    def create_jobcard(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        data = data.copy()
+        data["id"] = data.get("id") or str(uuid.uuid4())
+        if not data.get("jobcard_number"):
+            data["jobcard_number"] = self._next_jobcard_number()
+        data["created_at"] = data.get("created_at") or datetime.utcnow().isoformat()
+        data.setdefault("open", True)
+        if data.get("room_type") and isinstance(data.get("room_type"), str):
+            data["room_type"] = data["room_type"].strip()
+        self.jobcards.append(data)
+        self.persist()
+        return data
+
+    def update_jobcard(self, jobcard_id: str, data: Dict[str, Any]) -> bool:
+        for i, jc in enumerate(self.jobcards):
+            if jc.get("id") == jobcard_id:
+                data = data.copy()
+                data["id"] = jobcard_id
+                if data.get("room_type") and isinstance(data.get("room_type"), str):
+                    data["room_type"] = data["room_type"].strip()
+                data["updated_at"] = datetime.utcnow().isoformat()
+                self.jobcards[i] = data
+                self.persist()
+                return True
+        return False
+
+    def get_jobcard(self, jobcard_id: str) -> Optional[Dict[str, Any]]:
+        for jc in self.jobcards:
+            if jc.get("id") == jobcard_id:
+                return jc
+        return None
+
+    def list_jobcards(self, room: Optional[str] = None, open_only: Optional[bool] = None) -> List[Dict[str, Any]]:
+        out = []
+        for jc in self.jobcards:
+            if room and (jc.get("room_type") or "").strip() != room:
+                continue
+            if open_only is not None:
+                if open_only and not jc.get("open", False):
+                    continue
+                if (not open_only) and jc.get("open", False):
+                    continue
+            out.append(jc)
+        return out
+
+    def close_jobcard(self, jobcard_id: str, closed_at: Optional[str] = None) -> bool:
+        for jc in self.jobcards:
+            if jc.get("id") == jobcard_id:
+                jc["closed_at"] = closed_at or datetime.utcnow().isoformat()
+                jc["open"] = False
+                self.persist()
+                return True
+        return False
+
+    def rooms_with_open_jobcards(self) -> List[str]:
+        """
+        Return a normalized list of room_type strings (lowercase, stripped) that currently have open jobcards.
+        """
+        rooms = set()
+        for jc in self.jobcards:
+            if jc.get("open", False):
+                rt = jc.get("room_type", "")
+                if isinstance(rt, str) and rt.strip():
+                    rooms.add(rt.strip().lower())
+        return sorted(rooms)
+
+    def add_fault_category(self, cat: str) -> bool:
+        c = (cat or "").strip()
+        if not c:
+            return False
+        if c not in self.fault_categories:
+            self.fault_categories.append(c)
+            self.persist()
+            return True
+        return False
+
+    def generate_monthly_reports(self, year: int, month: int, output_dir: Optional[str] = None) -> Dict[str, str]:
+        out_dir = output_dir or self.report_dir
+        os.makedirs(out_dir, exist_ok=True)
+        by_room = {}
+        for jc in self.jobcards:
+            try:
+                created = datetime.fromisoformat(jc.get("created_at")).date()
+            except Exception:
+                continue
+            if created.year == year and created.month == month:
+                room = (jc.get("room_type") or "Unspecified").strip()
+                by_room.setdefault(room, []).append(jc)
+        results = {}
+        if not Workbook:
+            for room, jcs in by_room.items():
+                safe_room = room.replace(" ", "_")[:40]
+                path = os.path.join(out_dir, f"jobcards_{safe_room}_{year}_{month:02d}.csv")
+                try:
+                    with open(path, "w", newline="", encoding="utf-8") as f:
+                        writer = csv.writer(f)
+                        writer.writerow(["Jobcard Number", "Created At", "Closed At", "Open", "Force No", "Rank", "Reignited", "Reignited By", "Fault Category", "Fault Description", "Recipient Name", "Recipient Force No", "Recipient Rank", "Signed Off", "Signed Off By", "Due Date"])
+                        for jc in jcs:
+                            writer.writerow([
+                                jc.get("jobcard_number",""),
+                                jc.get("created_at",""),
+                                jc.get("closed_at",""),
+                                bool(jc.get("open", False)),
+                                jc.get("force_no",""),
+                                jc.get("rank",""),
+                                bool(jc.get("reignited", False)),
+                                jc.get("reignited_by_name",""),
+                                jc.get("fault_category",""),
+                                jc.get("fault_description",""),
+                                jc.get("recipient_name",""),
+                                jc.get("recipient_force_no",""),
+                                jc.get("recipient_rank",""),
+                                bool(jc.get("signed_off", False)),
+                                jc.get("signed_off_by",""),
+                                jc.get("due_date","")
+                            ])
+                    results[room] = path
+                except Exception:
+                    continue
+            return results
+
+        for room, jcs in by_room.items():
+            if not jcs:
+                continue
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "Jobcards"
+            headers = ["Jobcard Number", "Created At", "Closed At", "Open", "Force No", "Rank", "Reignited", "Reignited By", "Fault Category", "Fault Description", "Recipient Name", "Recipient Force No", "Recipient Rank", "Signed Off", "Signed Off By", "Due Date"]
+            ws.append(headers)
+            for jc in jcs:
+                ws.append([
+                    jc.get("jobcard_number",""),
+                    jc.get("created_at",""),
+                    jc.get("closed_at",""),
+                    bool(jc.get("open", False)),
+                    jc.get("force_no",""),
+                    jc.get("rank",""),
+                    bool(jc.get("reignited", False)),
+                    jc.get("reignited_by_name",""),
+                    jc.get("fault_category",""),
+                    jc.get("fault_description",""),
+                    jc.get("recipient_name",""),
+                    jc.get("recipient_force_no",""),
+                    jc.get("recipient_rank",""),
+                    bool(jc.get("signed_off", False)),
+                    jc.get("signed_off_by",""),
+                    jc.get("due_date","")
+                ])
+            safe_room = room.replace(" ", "_")[:40]
+            fname = f"jobcards_{safe_room}_{year}_{month:02d}.xlsx"
+            path = os.path.join(out_dir, fname)
+            try:
+                wb.save(path)
+                results[room] = path
+            except Exception:
+                pass
+        return results
+
+# ===== Signature Canvas =====
+class SignatureCanvas(tk.Canvas):
+    def __init__(self, master, width=360, height=120, bg="white", **kwargs):
+        super().__init__(master, width=width, height=height, bg=bg, **kwargs)
+        self.old_x = None
+        self.old_y = None
+        self.bind("<ButtonPress-1>", self._on_down)
+        self.bind("<B1-Motion>", self._on_move)
+        self.bind("<ButtonRelease-1>", self._on_up)
+        if Image and ImageDraw:
+            self._image = Image.new("RGB", (width, height), "white")
+            self._draw = ImageDraw.Draw(self._image)
+        else:
+            self._image = None
+            self._draw = None
+
+    def _on_down(self, event):
+        self.old_x = event.x
+        self.old_y = event.y
+
+    def _on_move(self, event):
+        if self.old_x is not None and self.old_y is not None:
+            self.create_line(self.old_x, self.old_y, event.x, event.y, width=2, fill="black", capstyle=tk.ROUND, smooth=True)
+            if self._draw:
+                self._draw.line([self.old_x, self.old_y, event.x, event.y], fill="black", width=2)
+        self.old_x = event.x
+        self.old_y = event.y
+
+    def _on_up(self, event):
+        self.old_x = None
+        self.old_y = None
+
+    def clear(self):
+        self.delete("all")
+        if self._image:
+            w, h = self._image.size
+            self._image = Image.new("RGB", (w, h), "white")
+            self._draw = ImageDraw.Draw(self._image)
+
+    def save(self, path: str) -> bool:
+        if self._image:
+            try:
+                self._image.save(path, "PNG")
+                return True
+            except Exception:
+                return False
+        try:
+            ps = self.postscript(colormode='color')
+            with open(path + ".ps", "w", encoding="utf-8") as f:
+                f.write(ps)
+            return True
+        except Exception:
+            return False
+# ===== Jobcard UI =====
+class JobcardManagerUI:
+    def __init__(self, parent: tk.Tk, mgr: JobcardManager, on_change_callback=None):
+        self.parent = parent
+        self.mgr = mgr
+        self.on_change_callback = on_change_callback
+        self.win: Optional[tk.Toplevel] = None
+        self.selected_id: Optional[str] = None
+        self._build_window()
+
+    def _on_closed_toggle(self):
+        try:
+            checked = bool(self.closed_checkbox_var.get())
+            if checked:
+                try:
+                    self.closed_label.grid()
+                    if DateEntry:
+                        self.jc_closed.grid()
+                    else:
+                        self.jc_closed_entry.grid()
+                except Exception:
+                    pass
+            else:
+                try:
+                    self.closed_label.grid_remove()
+                    if DateEntry:
+                        self.jc_closed.grid_remove()
+                    else:
+                        self.jc_closed_entry.grid_remove()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _build_window(self):
+        self.win = tk.Toplevel(self.parent)
+        self.win.title("Accommodation Jobcards")
+        self.win.geometry("1100x700")
+        self.win.protocol("WM_DELETE_WINDOW", self.win.withdraw)
+        left = ttk.Frame(self.win, padding=6)
+        left.pack(side="left", fill="y")
+        right = ttk.Frame(self.win, padding=6)
+        right.pack(side="right", fill="both", expand=True)
+        ttk.Label(left, text="Jobcards", font=("Helvetica", 12, "bold")).pack(anchor="w")
+
+        ttk.Label(left, text="Query", font=("Helvetica", 10, "bold")).pack(anchor="w", pady=(8,2))
+        qframe = ttk.Frame(left)
+        qframe.pack(fill="x", pady=2)
+        ttk.Label(qframe, text="Room Class:").grid(row=0, column=0, sticky="w")
+        self.query_class_var = tk.StringVar(value="")
+        ttk.Combobox(qframe, textvariable=self.query_class_var, values=["","A","B","C","Other"], state="readonly", width=10).grid(row=0, column=1, padx=4)
+        ttk.Label(qframe, text="Jobcard #:").grid(row=1, column=0, sticky="w")
+        self.query_jcnum_var = tk.StringVar()
+        ttk.Entry(qframe, textvariable=self.query_jcnum_var, width=12).grid(row=1, column=1, padx=4)
+        ttk.Button(qframe, text="Query", command=self.query_jobcards).grid(row=2, column=0, columnspan=2, pady=6, sticky="ew")
+
+        ttk.Button(left, text="Refresh List", command=self.refresh_list).pack(fill="x", pady=(6,4))
+        self.list_tv = ttk.Treeview(left, columns=("jcnum","room","created","open"), show="headings", height=18)
+        for c, h in [("jcnum","Job Card #"), ("room","Room"), ("created","Created"), ("open","Status")]:
+            self.list_tv.heading(c, text=h); self.list_tv.column(c, width=120 if c!="created" else 140)
+        self.list_tv.pack(pady=6)
+        self.list_tv.bind("<<TreeviewSelect>>", lambda e: self.on_select())
+        btns = ttk.Frame(left); btns.pack(fill="x")
+        ttk.Button(btns, text="Open", command=self.open_selected).pack(side="left", padx=2)
+        ttk.Button(btns, text="Open PDF", command=self.open_pdf_selected).pack(side="left", padx=2)
+        ttk.Button(btns, text="New", command=self.new_jobcard).pack(side="left", padx=2)
+        ttk.Button(btns, text="Delete", command=self.delete_selected).pack(side="left", padx=2)
+        ttk.Button(btns, text="Monthly Report", command=self.monthly_report_dialog).pack(side="left", padx=2)
+
+        frm = ttk.Frame(right); frm.pack(fill="both", expand=True)
+        r = 0
+        ttk.Label(frm, text="Job Card Number:").grid(row=r, column=0, sticky="e", padx=4, pady=4)
+        self.jc_number_var = tk.StringVar()
+        ttk.Entry(frm, textvariable=self.jc_number_var, state="readonly", width=30).grid(row=r, column=1, sticky="w", padx=4, pady=4)
+        ttk.Label(frm, text="Room:").grid(row=r, column=2, sticky="e", padx=4, pady=4)
+        self.jc_room_var = tk.StringVar()
+        ttk.Combobox(frm, textvariable=self.jc_room_var, values=list(BEDS_PER_ROOMTYPE.keys()), state="readonly", width=28).grid(row=r, column=3, sticky="w", padx=4, pady=4)
+        r += 1
+
+        self.reignited_var = tk.BooleanVar()
+        ttk.Checkbutton(frm, text="Reignited", variable=self.reignited_var).grid(row=r, column=0, sticky="w", padx=4, pady=4)
+        ttk.Label(frm, text="Reignited By (Name):").grid(row=r, column=1, sticky="e", padx=4, pady=4)
+        self.reignited_by_var = tk.StringVar()
+        ttk.Entry(frm, textvariable=self.reignited_by_var, width=30).grid(row=r, column=2, sticky="w", padx=4, pady=4)
+        ttk.Label(frm, text="Force No:").grid(row=r, column=3, sticky="e", padx=4, pady=4)
+        self.jc_force_no = tk.StringVar(); ttk.Entry(frm, textvariable=self.jc_force_no, width=20).grid(row=r, column=4, sticky="w", padx=4, pady=4)
+        r += 1
+        ttk.Label(frm, text="Rank:").grid(row=r, column=0, sticky="e", padx=4, pady=4)
+        self.jc_rank = tk.StringVar(); ttk.Entry(frm, textvariable=self.jc_rank, width=20).grid(row=r, column=1, sticky="w", padx=4, pady=4)
+        ttk.Label(frm, text="Fault Category:").grid(row=r, column=2, sticky="e", padx=4, pady=4)
+        self.jc_fault_cat = tk.StringVar()
+        self.jc_fault_cb = ttk.Combobox(frm, textvariable=self.jc_fault_cat, values=self.mgr.fault_categories, width=28)
+        self.jc_fault_cb.grid(row=r, column=3, sticky="w", padx=4, pady=4)
+        ttk.Button(frm, text="Add Category", command=self.add_fault_category).grid(row=r, column=4, sticky="w", padx=4, pady=4)
+        r += 1
+
+        ttk.Label(frm, text="Created Date:").grid(row=r, column=0, sticky="e", padx=4, pady=4)
+        if DateEntry:
+            self.jc_created = DateEntry(frm, date_pattern="yyyy-mm-dd")
+            self.jc_created.grid(row=r, column=1, sticky="w", padx=4, pady=4)
+        else:
+            self.jc_created = tk.StringVar(value=date.today().isoformat())
+            ttk.Entry(frm, textvariable=self.jc_created, width=20).grid(row=r, column=1, sticky="w", padx=4, pady=4)
+
+        self.closed_checkbox_var = tk.BooleanVar(value=False)
+        self.closed_checkbox = ttk.Checkbutton(frm, text="Closed", variable=self.closed_checkbox_var, command=self._on_closed_toggle)
+        self.closed_checkbox.grid(row=r, column=2, sticky="w", padx=4, pady=4)
+
+        self.closed_label = ttk.Label(frm, text="Closed Date:")
+        self.closed_label.grid(row=r, column=3, sticky="e", padx=4, pady=4)
+
+        if DateEntry:
+            self.jc_closed = DateEntry(frm, date_pattern="yyyy-mm-dd")
+            self.jc_closed.grid(row=r, column=4, sticky="w", padx=4, pady=4)
+        else:
+            self.jc_closed_var = tk.StringVar()
+            self.jc_closed_entry = ttk.Entry(frm, textvariable=self.jc_closed_var, width=20)
+            self.jc_closed_entry.grid(row=r, column=4, sticky="w", padx=4, pady=4)
+
+        if not bool(self.closed_checkbox_var.get()):
+            try:
+                self.closed_label.grid_remove()
+                if DateEntry:
+                    self.jc_closed.grid_remove()
+                else:
+                    self.jc_closed_entry.grid_remove()
+            except Exception:
+                pass
+
+        r += 1
+
+        ttk.Label(frm, text="Due Date:").grid(row=r, column=0, sticky="e", padx=4, pady=4)
+        if DateEntry:
+            self.jc_due = DateEntry(frm, date_pattern="yyyy-mm-dd")
+            self.jc_due.grid(row=r, column=1, sticky="w", padx=4, pady=4)
+        else:
+            self.jc_due = tk.StringVar()
+            ttk.Entry(frm, textvariable=self.jc_due, width=20).grid(row=r, column=1, sticky="w", padx=4, pady=4)
+        r += 1
+
+        ttk.Label(frm, text="Fault Description:").grid(row=r, column=0, sticky="ne", padx=4, pady=4)
+        self.jc_fault_text = tk.Text(frm, width=70, height=8, wrap="word")
+        self.jc_fault_text.grid(row=r, column=1, columnspan=4, sticky="w", padx=4, pady=4)
+        r += 1
+        ttk.Label(frm, text="Recipient Name:").grid(row=r, column=0, sticky="e", padx=4, pady=4)
+        self.rec_name = tk.StringVar(); ttk.Entry(frm, textvariable=self.rec_name, width=24).grid(row=r, column=1, sticky="w", padx=4, pady=4)
+        ttk.Label(frm, text="Recipient Force No:").grid(row=r, column=2, sticky="e", padx=4, pady=4)
+        self.rec_force = tk.StringVar(); ttk.Entry(frm, textvariable=self.rec_force, width=20).grid(row=r, column=3, sticky="w", padx=4, pady=4)
+        ttk.Label(frm, text="Recipient Rank:").grid(row=r, column=4, sticky="e", padx=4, pady=4)
+        self.rec_rank = tk.StringVar(); ttk.Entry(frm, textvariable=self.rec_rank, width=16).grid(row=r, column=5, sticky="w", padx=4, pady=4)
+        r += 1
+        ttk.Label(frm, text="Recipient Signature:").grid(row=r, column=0, sticky="ne", padx=4, pady=4)
+        self.sig_canvas = SignatureCanvas(frm)
+        self.sig_canvas.grid(row=r, column=1, columnspan=3, sticky="w", padx=4, pady=4)
+        ttk.Button(frm, text="Clear Signature", command=self.sig_canvas.clear).grid(row=r, column=4, sticky="w", padx=4, pady=4)
+        r += 1
+        self.signed_off_var = tk.BooleanVar()
+        ttk.Checkbutton(frm, text="Signed Off", variable=self.signed_off_var).grid(row=r, column=0, sticky="w", padx=4, pady=4)
+        ttk.Label(frm, text="Signed Off By:").grid(row=r, column=1, sticky="e", padx=4, pady=4)
+        self.signed_off_by = tk.StringVar(); ttk.Entry(frm, textvariable=self.signed_off_by, width=28).grid(row=r, column=2, sticky="w", padx=4, pady=4)
+        r += 1
+        act = ttk.Frame(frm); act.grid(row=r, column=0, columnspan=6, pady=10)
+        ttk.Button(act, text="Save", command=self.save_jobcard).pack(side="left", padx=6)
+        ttk.Button(act, text="Open", command=self.open_selected).pack(side="left", padx=6)
+        ttk.Button(act, text="Edit", command=self.edit_selected).pack(side="left", padx=6)
+        ttk.Button(act, text="Print", command=self.print_selected).pack(side="left", padx=6)
+        ttk.Button(act, text="Close Jobcard", command=self.close_selected).pack(side="left", padx=6)
+        self.win.withdraw()
+        self.refresh_list()
+
+    def show(self):
+        try:
+            if self.win is None:
+                self._build_window()
+            self.win.deiconify()
+            try:
+                self.win.lift()
+            except Exception:
+                pass
+            try:
+                self.win.focus_force()
+            except Exception:
+                pass
+            self.refresh_list()
+        except Exception:
+            pass
+
+    def refresh_list(self):
+        try:
+            for iid in self.list_tv.get_children():
+                self.list_tv.delete(iid)
+            room_filter = (self.query_class_var.get() or "")
+            if room_filter:
+                room_filter_up = room_filter.upper()
+                filtered = []
+                for jc in self.mgr.jobcards:
+                    rt = (jc.get("room_type") or "").strip()
+                    rt_cls = ROOM_TO_CLASS.get(rt, "").upper() if rt else ""
+                    if rt_cls and rt_cls == room_filter_up:
+                        filtered.append(jc)
+                jcs = filtered
+            else:
+                jcs = list(self.mgr.jobcards)
+            for jc in jcs:
+                created = (jc.get("created_at") or "")[:19]
+                status = "Open" if jc.get("open", True) else "Closed"
+                room_display = jc.get("room_type","")
+                self.list_tv.insert("", "end", iid=jc["id"], values=(jc.get("jobcard_number",""), room_display, created, status))
+            try:
+                self.mgr.fault_categories = list(dict.fromkeys([c.strip() for c in (self.mgr.fault_categories or []) if c]))
+                self.jc_fault_cb["values"] = self.mgr.fault_categories
+            except Exception:
+                pass
+        except Exception:
+            print("Error refreshing jobcard list", file=sys.stderr)
+
+    def query_jobcards(self):
+        cls = (self.query_class_var.get() or "").strip()
+        jcnum = (self.query_jcnum_var.get() or "").strip()
+        matches = []
+        if jcnum:
+            for jc in self.mgr.jobcards:
+                if (jc.get("jobcard_number") or "").strip().lower() == jcnum.strip().lower():
+                    matches.append(jc)
+        elif cls:
+            cls_up = cls.upper()
+            for jc in self.mgr.jobcards:
+                rt = (jc.get("room_type") or "").strip()
+                rt_cls = ROOM_TO_CLASS.get(rt, "").upper() if rt else ""
+                if rt_cls and rt_cls == cls_up:
+                    matches.append(jc)
+        else:
+            self.refresh_list()
+            return
+        for iid in self.list_tv.get_children():
+            self.list_tv.delete(iid)
+        for jc in matches:
+            created = (jc.get("created_at") or "")[:19]
+            status = "Open" if jc.get("open", True) else "Closed"
+            room_display = jc.get("room_type","")
+            self.list_tv.insert("", "end", iid=jc["id"], values=(jc.get("jobcard_number",""), room_display, created, status))
+
+    def on_select(self):
+        sel = self.list_tv.selection()
+        if not sel:
+            return
+        self.load_jobcard(sel[0])
+
+    def load_jobcard(self, jc_id: str):
+        jc = self.mgr.get_jobcard(jc_id)
+        if not jc:
+            messagebox.showerror("Not found", "Jobcard not found")
+            return
+        self.selected_id = jc_id
+        self.jc_number_var.set(jc.get("jobcard_number",""))
+        self.jc_room_var.set(jc.get("room_type",""))
+        self.reignited_var.set(bool(jc.get("reignited", False)))
+        self.reignited_by_var.set(jc.get("reignited_by_name",""))
+        self.jc_force_no.set(jc.get("force_no",""))
+        self.jc_rank.set(jc.get("rank",""))
+        if jc.get("fault_category") and jc.get("fault_category").strip() not in self.mgr.fault_categories:
+            self.mgr.add_fault_category(jc.get("fault_category").strip())
+        try:
+            self.jc_fault_cb["values"] = self.mgr.fault_categories
+            self.jc_fault_cat.set(jc.get("fault_category",""))
+        except Exception:
+            pass
+        try:
+            if DateEntry:
+                if jc.get("created_at"):
+                    try:
+                        self.jc_created.set_date(datetime.fromisoformat(jc.get("created_at")).date())
+                    except Exception:
+                        pass
+                closed_val = jc.get("closed_at")
+                if closed_val and not jc.get("open", True):
+                    try:
+                        self.closed_checkbox_var.set(True)
+                        self.jc_closed.set_date(datetime.fromisoformat(closed_val).date())
+                    except Exception:
+                        try:
+                            self.jc_closed.set_date(date.today())
+                        except Exception:
+                            pass
+                else:
+                    self.closed_checkbox_var.set(False)
+                self._on_closed_toggle()
+                if jc.get("due_date"):
+                    try:
+                        self.jc_due.set_date(datetime.fromisoformat(jc.get("due_date")).date())
+                    except Exception:
+                        pass
+            else:
+                if jc.get("created_at"):
+                    self.jc_created.set(jc.get("created_at")[:10])
+                closed_val = jc.get("closed_at")
+                if closed_val and not jc.get("open", True):
+                    self.closed_checkbox_var.set(True)
+                    try:
+                        self.jc_closed_var.set(closed_val[:10])
+                    except Exception:
+                        self.jc_closed_var.set("")
+                else:
+                    self.closed_checkbox_var.set(False)
+                self._on_closed_toggle()
+                if jc.get("due_date"):
+                    self.jc_due.set(jc.get("due_date")[:10])
+        except Exception:
+            pass
+        self.jc_fault_text.delete("1.0", tk.END)
+        self.jc_fault_text.insert("1.0", jc.get("fault_description",""))
+        self.rec_name.set(jc.get("recipient_name",""))
+        self.rec_force.set(jc.get("recipient_force_no",""))
+        self.rec_rank.set(jc.get("recipient_rank",""))
+        sig = jc.get("recipient_signature")
+        if sig and os.path.exists(sig) and Image and ImageTk:
+            try:
+                img = Image.open(sig).resize((360,120))
+                self.sig_canvas.clear()
+                self.sig_img = ImageTk.PhotoImage(img)
+                self.sig_canvas.create_image(0, 0, image=self.sig_img, anchor="nw")
+            except Exception:
+                self.sig_canvas.clear()
+        else:
+            self.sig_canvas.clear()
+        self.signed_off_var.set(bool(jc.get("signed_off", False)))
+        self.signed_off_by.set(jc.get("signed_off_by",""))
+    def gather_form(self) -> Dict[str, Any]:
+        if DateEntry:
+            created = self.jc_created.get_date().isoformat()
+            if bool(self.closed_checkbox_var.get()):
+                closed = self.jc_closed.get_date().isoformat()
+            else:
+                closed = None
+            due = self.jc_due.get_date().isoformat() if getattr(self, "jc_due", None) else None
+        else:
+            created = self.jc_created.get()
+            closed = self.jc_closed_var.get() if bool(self.closed_checkbox_var.get()) else ""
+            due = self.jc_due.get()
+        data = {
+            "jobcard_number": self.jc_number_var.get() or None,
+            "room_type": (self.jc_room_var.get() or "").strip(),
+            "reignited": bool(self.reignited_var.get()),
+            "reignited_by_name": self.reignited_by_var.get().strip(),
+            "force_no": self.jc_force_no.get().strip(),
+            "rank": self.jc_rank.get().strip(),
+            "fault_category": self.jc_fault_cat.get().strip(),
+            "created_at": created,
+            "closed_at": closed if closed else None,
+            "due_date": due,
+            "fault_description": self.jc_fault_text.get("1.0","end").strip(),
+            "recipient_name": self.rec_name.get().strip(),
+            "recipient_force_no": self.rec_force.get().strip(),
+            "recipient_rank": self.rec_rank.get().strip(),
+            "signed_off": bool(self.signed_off_var.get()),
+            "signed_off_by": self.signed_off_by.get().strip(),
+            "open": False if (closed and str(closed).strip()) else True
+        }
+        return data
+
+    def save_jobcard(self):
+        data = self.gather_form()
+        sig_path = None
+        try:
+            sig_path = os.path.join(SIGNATURES_DIR, f"sig_{uuid.uuid4().hex}.png")
+            saved_sig = self.sig_canvas.save(sig_path)
+            if saved_sig:
+                data["recipient_signature"] = sig_path
+        except Exception:
+            pass
+
+        try:
+            if not self.selected_id:
+                created = self.mgr.create_jobcard(data)
+                try:
+                    self.mgr.persist()
+                except Exception:
+                    pass
+                self.refresh_list()
+                if isinstance(created, dict):
+                    self.selected_id = created.get("id")
+                    messagebox.showinfo("Saved", f"Jobcard created: {created.get('jobcard_number','')}")
+                else:
+                    if self.mgr.jobcards:
+                        jc = self.mgr.jobcards[-1]
+                        self.selected_id = jc.get("id")
+                        messagebox.showinfo("Saved", f"Jobcard created: {jc.get('jobcard_number','')}")
+                    else:
+                        messagebox.showinfo("Saved", "Jobcard created")
+            else:
+                data["id"] = self.selected_id
+                updated = self.mgr.update_jobcard(self.selected_id, data)
+                if updated:
+                    messagebox.showinfo("Saved", "Jobcard updated")
+                else:
+                    messagebox.showerror("Error", "Failed to update jobcard")
+        except Exception as e:
+            try:
+                self.mgr.persist()
+            except Exception:
+                pass
+            messagebox.showerror("Error", f"Failed to save jobcard: {e}")
+
+        if data.get("fault_category"):
+            try:
+                self.mgr.add_fault_category(data["fault_category"])
+            except Exception:
+                pass
+        try:
+            self.mgr.persist()
+        except Exception:
+            pass
+
+        try:
+            self.jc_fault_cb["values"] = self.mgr.fault_categories
+        except Exception:
+            pass
+
+        try:
+            self.refresh_list()
+        except Exception:
+            pass
+        if self.on_change_callback:
+            try:
+                self.on_change_callback()
+            except Exception:
+                pass
+
+    def new_jobcard(self):
+        self.selected_id = None
+        self.jc_number_var.set(self.mgr._next_jobcard_number())
+        self.jc_room_var.set("")
+        self.reignited_var.set(False)
+        self.reignited_by_var.set("")
+        self.jc_force_no.set("")
+        self.jc_rank.set("")
+        self.jc_fault_cb["values"] = self.mgr.fault_categories
+        self.jc_fault_cat.set("")
+        if DateEntry:
+            try:
+                self.jc_created.set_date(date.today())
+            except Exception:
+                pass
+            self.closed_checkbox_var.set(False)
+            try:
+                self.jc_closed.set_date(date.today())
+            except Exception:
+                pass
+        else:
+            self.jc_created.set(date.today().isoformat())
+            self.jc_closed_var.set("")
+            self.closed_checkbox_var.set(False)
+        self._on_closed_toggle()
+        if DateEntry:
+            try:
+                self.jc_due.set_date(date.today())
+            except Exception:
+                pass
+        else:
+            self.jc_due.set("")
+        self.jc_fault_text.delete("1.0", tk.END)
+        self.rec_name.set(""); self.rec_force.set(""); self.rec_rank.set("")
+        self.sig_canvas.clear()
+        self.signed_off_var.set(False); self.signed_off_by.set("")
+
+    def open_selected(self):
+        sel = self.list_tv.selection()
+        if not sel:
+            messagebox.showwarning("Open", "Select a jobcard")
+            return
+        self.load_jobcard(sel[0])
+
+    def open_pdf_selected(self):
+        sel = self.list_tv.selection()
+        if not sel:
+            messagebox.showwarning("Open PDF", "Select a jobcard")
+            return
+        jc_id = sel[0]
+        jc = self.mgr.get_jobcard(jc_id)
+        if not jc:
+            messagebox.showerror("Error", "Jobcard not found")
+            return
+        fname_base = jc.get("jobcard_number","").replace("/", "_")
+        out_pdf = os.path.join(self.mgr.report_dir, f"{fname_base}.pdf")
+        try:
+            generate_jobcard_pdf(jc, out_pdf)
+            open_file(out_pdf)
+            messagebox.showinfo("PDF", f"Jobcard PDF opened: {out_pdf}")
+        except Exception as e:
+            messagebox.showerror("PDF Error", str(e))
+
+    def edit_selected(self):
+        sel = self.list_tv.selection()
+        if not sel:
+            messagebox.showwarning("Edit", "Select a jobcard")
+            return
+        self.load_jobcard(sel[0])
+
+    def delete_selected(self):
+        sel = self.list_tv.selection()
+        if not sel:
+            messagebox.showwarning("Delete", "Select a jobcard")
+            return
+        jc_id = sel[0]
+        jc = self.mgr.get_jobcard(jc_id)
+        if not jc:
+            messagebox.showerror("Error", "Jobcard not found"); return
+        if messagebox.askyesno("Delete", f"Delete jobcard {jc.get('jobcard_number')}?"):
+            sig = jc.get("recipient_signature")
+            if sig and os.path.exists(sig):
+                try:
+                    os.remove(sig)
+                except Exception:
+                    pass
+            self.mgr.jobcards = [j for j in self.mgr.jobcards if j.get("id") != jc_id]
+            self.mgr.persist()
+            if self.on_change_callback:
+                try:
+                    self.on_change_callback()
+                except Exception:
+                    pass
+            self.refresh_list()
+            messagebox.showinfo("Deleted", "Jobcard deleted")
+
+    def close_selected(self):
+        if not self.selected_id:
+            messagebox.showwarning("Close", "Load a jobcard first"); return
+        try:
+            if DateEntry:
+                if bool(self.closed_checkbox_var.get()):
+                    closed_at = self.jc_closed.get_date().isoformat()
+                else:
+                    if not messagebox.askyesno("Confirm Close", "Closed checkbox is not checked. Do you want to close using current date?"):
+                        return
+                    closed_at = datetime.utcnow().isoformat()
+            else:
+                if bool(self.closed_checkbox_var.get()):
+                    closed_at = self.jc_closed_var.get() or datetime.utcnow().isoformat()
+                else:
+                    if not messagebox.askyesno("Confirm Close", "Closed checkbox is not checked. Do you want to close using current date?"):
+                        return
+                    closed_at = datetime.utcnow().isoformat()
+            ok = self.mgr.close_jobcard(self.selected_id, closed_at=closed_at)
+            if ok:
+                self.mgr.persist()
+                if self.on_change_callback:
+                    try:
+                        self.on_change_callback()
+                    except Exception:
+                        pass
+                self.closed_checkbox_var.set(True)
+                try:
+                    if DateEntry:
+                        try:
+                            self.jc_closed.set_date(datetime.fromisoformat(closed_at).date())
+                        except Exception:
+                            pass
+                    else:
+                        self.jc_closed_var.set(closed_at[:10])
+                except Exception:
+                    pass
+                self._on_closed_toggle()
+                messagebox.showinfo("Closed", "Jobcard closed")
+                self.refresh_list()
+            else:
+                messagebox.showerror("Error", "Failed to close jobcard")
+        except Exception as e:
+            messagebox.showerror("Error", str(e))
+
+    def print_selected(self):
+        sel = self.list_tv.selection()
+        jc_id = sel[0] if sel else self.selected_id
+        if not jc_id:
+            messagebox.showwarning("Print", "Select or load a jobcard first"); return
+        jc = self.mgr.get_jobcard(jc_id)
+        if not jc:
+            messagebox.showerror("Error", "Jobcard not found"); return
+        fname_base = jc.get("jobcard_number","").replace("/", "_")
+        out_pdf = os.path.join(self.mgr.report_dir, f"{fname_base}.pdf")
+        try:
+            generate_jobcard_pdf(jc, out_pdf)
+            open_file(out_pdf)
+            messagebox.showinfo("Printed", f"PDF saved: {out_pdf}")
+        except Exception as e:
+            out_txt = os.path.join(self.mgr.report_dir, f"{fname_base}.txt")
+            try:
+                with open(out_txt, "w", encoding="utf-8") as f:
+                    f.write(json.dumps(jc, indent=2))
+                open_file(out_txt)
+                messagebox.showinfo("Saved", f"Text jobcard saved: {out_txt}")
+            except Exception as ex:
+                messagebox.showerror("Print Error", str(ex))
+
+    def add_fault_category(self):
+        val = simpledialog.askstring("Add Fault Category", "Enter new fault category:")
+        if not val:
+            return
+        added = self.mgr.add_fault_category(val.strip())
+        if added:
+            try:
+                self.jc_fault_cb["values"] = self.mgr.fault_categories
+            except Exception:
+                pass
+            messagebox.showinfo("Added", f"Category added: {val}")
+        else:
+            messagebox.showinfo("Not added", f"Category exists or invalid: {val}")
+
+    def monthly_report_dialog(self):
+        dlg = tk.Toplevel(self.win)
+        dlg.title("Jobcard Monthly Report")
+        dlg.geometry("300x140")
+        ttk.Label(dlg, text="Year:").grid(row=0, column=0, padx=6, pady=6)
+        yvar = tk.IntVar(value=datetime.now().year); ttk.Entry(dlg, textvariable=yvar, width=10).grid(row=0, column=1, padx=6, pady=6)
+        ttk.Label(dlg, text="Month:").grid(row=1, column=0, padx=6, pady=6)
+        mvar = tk.IntVar(value=datetime.now().month); ttk.Entry(dlg, textvariable=mvar, width=10).grid(row=1, column=1, padx=6, pady=6)
+        def do_gen():
+            try:
+                res = self.mgr.generate_monthly_reports(int(yvar.get()), int(mvar.get()), self.mgr.report_dir)
+                if not res:
+                    messagebox.showinfo("Report", "No jobcards for that period")
+                else:
+                    messagebox.showinfo("Report", "Reports created:\n" + "\n".join(f"{k}: {v}" for k,v in res.items()))
+            except Exception as e:
+                messagebox.showerror("Report Error", str(e))
+        ttk.Button(dlg, text="Generate", command=do_gen).grid(row=2, column=0, columnspan=2, pady=10)
+        ttk.Button(dlg, text="Close", command=dlg.destroy).grid(row=3, column=0, columnspan=2, pady=6)
+# ===== GUI APPLICATION =====
+class AccommodationApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("AFMDW Accommodation Management Centre")
+        self.geometry("1400x900")
+        try:
+            self.state('zoomed')
+        except Exception:
+            pass
+
+        self.booking_mgr = BookingManager()
+        self.jobcard_mgr = JobcardManager()
+        self.jobcard_ui: Optional[JobcardManagerUI] = None
+
+        self._wrap_jobcard_notifications()
+
+        self.current_user = None
+        self.current_booking_id = None
+        self.current_pdf_path = None
+        self.logo_image = None
+        self.login_logo_image = None
+        self.temp_attachments: List[str] = []
+        self._notified_flags = set()
+
+        self._show_login()
+
+    def _wrap_jobcard_notifications(self):
+        def refresh_tiles_and_ui():
+            try:
+                self._refresh_horizontal_availability()
+            except Exception:
+                pass
+            try:
+                if self.jobcard_ui:
+                    self.jobcard_ui.refresh_list()
+            except Exception:
+                pass
+
+        if hasattr(self.jobcard_mgr, "create_jobcard"):
+            orig = self.jobcard_mgr.create_jobcard
+            def wrapped(data):
+                res = orig(data)
+                refresh_tiles_and_ui()
+                return res
+            self.jobcard_mgr.create_jobcard = wrapped
+        if hasattr(self.jobcard_mgr, "update_jobcard"):
+            orig_upd = self.jobcard_mgr.update_jobcard
+            def wrapped_update(jid, data):
+                ok = orig_upd(jid, data)
+                refresh_tiles_and_ui()
+                return ok
+            self.jobcard_mgr.update_jobcard = wrapped_update
+        if hasattr(self.jobcard_mgr, "close_jobcard"):
+            orig_close = self.jobcard_mgr.close_jobcard
+            def wrapped_close(jid, closed_at=None):
+                ok = orig_close(jid, closed_at)
+                refresh_tiles_and_ui()
+                return ok
+            self.jobcard_mgr.close_jobcard = wrapped_close
+
+    def _show_login(self):
+        for w in self.winfo_children():
+            w.destroy()
+        container = ttk.Frame(self)
+        container.place(relx=0.5, rely=0.5, anchor="center")
+        if os.path.exists(LOGO_PATH) and Image and ImageTk:
+            try:
+                logo_pil = Image.open(LOGO_PATH).resize((120, 100), Image.Resampling.LANCZOS)
+                self.login_logo_image = ImageTk.PhotoImage(logo_pil)
+                tk.Label(container, image=self.login_logo_image).grid(row=0, column=0, columnspan=2, pady=(0, 20))
+            except Exception:
+                pass
+        ttk.Label(container, text="AFMDW Accommodation System", font=("Helvetica", 18, "bold")).grid(row=1, column=0, columnspan=2, pady=(0, 10))
+        ttk.Label(container, text="Login", font=("Helvetica", 14)).grid(row=3, column=0, columnspan=2, pady=(0, 20))
+        ttk.Label(container, text="Username:").grid(row=4, column=0, sticky="e", padx=10, pady=10)
+        self.username_var = tk.StringVar()
+        ttk.Entry(container, textvariable=self.username_var, width=30).grid(row=4, column=1, padx=10, pady=10)
+        ttk.Label(container, text="Password:").grid(row=5, column=0, sticky="e", padx=10, pady=10)
+        self.password_var = tk.StringVar()
+        password_entry = ttk.Entry(container, textvariable=self.password_var, show="*", width=30)
+        password_entry.grid(row=5, column=1, padx=10, pady=10)
+        password_entry.bind('<Return>', lambda e: self._do_login())
+        ttk.Button(container, text="Login", command=self._do_login, width=15).grid(row=6, column=0, columnspan=2, pady=20)
+        ttk.Button(container, text="Register New User", command=self._show_register, width=15).grid(row=7, column=0, columnspan=2)
+        ttk.Label(container, text="Air Force Museum Development Wing", font=("Helvetica", 9), foreground="gray").grid(row=8, column=0, columnspan=2, pady=(30, 0))
+        ttk.Label(container, text="Semper Alta Pete", font=("Helvetica", 8, "italic"), foreground="gray").grid(row=9, column=0, columnspan=2, pady=(5, 0))
+
+    def _do_login(self):
+        username, password = self.username_var.get().strip(), self.password_var.get()
+        if self.booking_mgr.verify_user_credentials(username, password):
+            self.current_user = username
+            try:
+                self._notify_due_bookouts(include_booked_out=True)
+            except Exception:
+                pass
+            if self.booking_mgr.users.get(username, {}).get("require_password_change", False):
+                messagebox.showinfo("Password Change Required", "You must change your password")
+                self._show_change_password(force=True)
+            else:
+                self._show_main_app()
+        else:
+            messagebox.showerror("Login Failed", "Invalid username or password")
+
+    def _show_register(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("Register User")
+        dlg.geometry("400x300")
+        ttk.Label(dlg, text="Username:").grid(row=0, column=0, sticky="e", padx=10, pady=10)
+        username_var = tk.StringVar()
+        ttk.Entry(dlg, textvariable=username_var).grid(row=0, column=1, padx=10, pady=10)
+        ttk.Label(dlg, text="Password:").grid(row=1, column=0, sticky="e", padx=10, pady=10)
+        password_var = tk.StringVar()
+        ttk.Entry(dlg, textvariable=password_var, show="*").grid(row=1, column=1, padx=10, pady=10)
+        ttk.Label(dlg, text="Full Name:").grid(row=2, column=0, sticky="e", padx=10, pady=10)
+        fullname_var = tk.StringVar()
+        ttk.Entry(dlg, textvariable=fullname_var).grid(row=2, column=1, padx=10, pady=10)
+        def do_register():
+            u, p, fn = username_var.get().strip(), password_var.get().strip(), fullname_var.get().strip()
+            if not u or not p:
+                messagebox.showwarning("Register", "Username and password required")
+                return
+            try:
+                self.booking_mgr.add_user(u, p, fn)
+                messagebox.showinfo("Success", f"User {u} registered")
+                dlg.destroy()
+            except Exception as e:
+                messagebox.showerror("Error", str(e))
+        ttk.Button(dlg, text="Register", command=do_register).grid(row=3, column=0, columnspan=2, pady=20)
+
+    def _show_change_password(self, force=False):
+        dlg = tk.Toplevel(self)
+        dlg.title("Change Password")
+        dlg.geometry("400x200")
+        ttk.Label(dlg, text="New Password:").grid(row=0, column=0, sticky="e", padx=10, pady=10)
+        new_pwd_var = tk.StringVar()
+        ttk.Entry(dlg, textvariable=new_pwd_var, show="*").grid(row=0, column=1, padx=10, pady=10)
+        ttk.Label(dlg, text="Confirm:").grid(row=1, column=0, sticky="e", padx=10, pady=10)
+        confirm_var = tk.StringVar()
+        ttk.Entry(dlg, textvariable=confirm_var, show="*").grid(row=1, column=1, padx=10, pady=10)
+        def do_change():
+            if new_pwd_var.get() != confirm_var.get():
+                messagebox.showerror("Error", "Passwords do not match")
+                return
+            if not new_pwd_var.get():
+                messagebox.showerror("Error", "Password cannot be empty")
+                return
+            try:
+                self.booking_mgr.set_user_password(self.current_user, new_pwd_var.get())
+                messagebox.showinfo("Success", "Password changed")
+                dlg.destroy()
+                if force:
+                    self._show_main_app()
+            except Exception as e:
+                messagebox.showerror("Error", str(e))
+        ttk.Button(dlg, text="Change Password", command=do_change).grid(row=2, column=0, columnspan=2, pady=20)
+
+    def _logout(self):
+        self.current_user = None
+        self.current_booking_id = None
+        self._show_login()
+
+    def _show_main_app(self):
+        for w in self.winfo_children():
+            w.destroy()
+        if os.path.exists(LOGO_PATH) and Image and ImageTk:
+            try:
+                self.logo_image = ImageTk.PhotoImage(Image.open(LOGO_PATH).resize((100, 80), Image.Resampling.LANCZOS))
+            except Exception:
+                self.logo_image = None
+        menubar = tk.Menu(self)
+        self.config(menu=menubar)
+        file_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="File", menu=file_menu)
+        file_menu.add_command(label="Export CSV", command=self._export_csv)
+        file_menu.add_command(label="Export Excel", command=self._export_excel)
+        file_menu.add_command(label="Import Bookings (CSV)", command=self._import_bookings)
+        file_menu.add_separator()
+        file_menu.add_command(label="Logout", command=self._logout)
+        file_menu.add_command(label="Exit", command=self.quit)
+        tools_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="Tools", menu=tools_menu)
+        tools_menu.add_command(label="Monthly Report", command=self._generate_monthly_report)
+        tools_menu.add_command(label="Bookings by Room/Meals", command=self._show_bookings_by_room_meals)
+        tools_menu.add_command(label="Email Settings", command=self._show_email_settings)
+        tools_menu.add_separator()
+        tools_menu.add_command(label="Review Future Booked Out", command=self._review_future_booked_out)
+        tools_menu.add_separator()
+        tools_menu.add_command(label="Jobcards", command=self._open_jobcards)
+        if self.booking_mgr.is_user_admin(self.current_user):
+            admin_menu = tk.Menu(menubar, tearoff=0)
+            menubar.add_cascade(label="Admin", menu=admin_menu)
+            admin_menu.add_command(label="Manage Users", command=self._manage_users)
+        main_paned = ttk.PanedWindow(self, orient=tk.VERTICAL)
+        main_paned.pack(fill="both", expand=True, padx=5, pady=5)
+        top_frame = ttk.Frame(main_paned)
+        main_paned.add(top_frame, weight=7)
+        if self.logo_image:
+            tk.Label(top_frame, image=self.logo_image).place(relx=1.0, rely=0.0, anchor="ne", x=-10, y=10)
+        form_frame = ttk.LabelFrame(top_frame, text="Booking Form", padding=5)
+        form_frame.pack(side="top", fill="both", expand=True, pady=(0, 3))
+        self._build_booking_form(form_frame)
+        list_frame = ttk.LabelFrame(top_frame, text="Bookings List", padding=5)
+        list_frame.pack(side="bottom", fill="x", expand=False, pady=(3, 0))
+        self._build_bookings_list(list_frame)
+        bottom_frame = ttk.LabelFrame(main_paned, text="Room Availability (Beds)", padding=5)
+        main_paned.add(bottom_frame, weight=2)
+        self._build_horizontal_availability(bottom_frame)
+        try:
+            self._notify_due_bookouts(include_booked_out=False)
+        except Exception:
+            pass
+
+    def _open_jobcards(self):
+        if not self.jobcard_ui:
+            self.jobcard_ui = JobcardManagerUI(self, self.jobcard_mgr, on_change_callback=self._refresh_horizontal_availability)
+        self.jobcard_ui.show()
+    def _compose_email_dialog(self, default_to: Optional[str] = "", default_subject: Optional[str] = "", default_body: Optional[str] = "", include_pdf: bool = True, booking_id: Optional[str] = None):
+        dlg = tk.Toplevel(self)
+        dlg.title("Compose Email")
+        dlg.geometry("800x650")
+        cfg = self.booking_mgr.email_config or {}
+        default_from = cfg.get("from_address") or cfg.get("username") or ""
+        frame = ttk.Frame(dlg, padding=10)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="From:").grid(row=0, column=0, sticky="e", padx=5, pady=4)
+        from_var = tk.StringVar(value=default_from)
+        ttk.Entry(frame, textvariable=from_var, width=60).grid(row=0, column=1, columnspan=3, sticky="w", padx=5, pady=4)
+        ttk.Label(frame, text="To:").grid(row=1, column=0, sticky="e", padx=5, pady=4)
+        to_var = tk.StringVar(value=default_to or "")
+        ttk.Entry(frame, textvariable=to_var, width=60).grid(row=1, column=1, columnspan=3, sticky="w", padx=5, pady=4)
+        ttk.Label(frame, text="Cc:").grid(row=2, column=0, sticky="e", padx=5, pady=4)
+        cc_var = tk.StringVar(value="")
+        ttk.Entry(frame, textvariable=cc_var, width=60).grid(row=2, column=1, columnspan=3, sticky="w", padx=5, pady=4)
+        ttk.Label(frame, text="Bcc:").grid(row=3, column=0, sticky="e", padx=5, pady=4)
+        bcc_var = tk.StringVar(value="")
+        ttk.Entry(frame, textvariable=bcc_var, width=60).grid(row=3, column=1, columnspan=3, sticky="w", padx=5, pady=4)
+        ttk.Label(frame, text="Subject:").grid(row=4, column=0, sticky="e", padx=5, pady=4)
+        subject_var = tk.StringVar(value=default_subject or "")
+        ttk.Entry(frame, textvariable=subject_var, width=60).grid(row=4, column=1, columnspan=3, sticky="w", padx=5, pady=4)
+        ttk.Label(frame, text="Body:").grid(row=5, column=0, sticky="ne", padx=5, pady=4)
+        body_text = tk.Text(frame, width=72, height=20)
+        body_text.grid(row=5, column=1, columnspan=3, sticky="w", padx=5, pady=4)
+        if default_body:
+            body_text.insert("1.0", default_body)
+        ttk.Label(frame, text="Attachments:").grid(row=6, column=0, sticky="ne", padx=5, pady=4)
+        attach_frame = ttk.Frame(frame)
+        attach_frame.grid(row=6, column=1, columnspan=3, sticky="w", padx=5, pady=4)
+        attach_listbox = tk.Listbox(attach_frame, height=5, width=60)
+        attach_listbox.pack(side="left", fill="y", padx=(0, 5))
+        attach_scroll = ttk.Scrollbar(attach_frame, orient="vertical", command=attach_listbox.yview)
+        attach_scroll.pack(side="right", fill="y")
+        attach_listbox.config(yscrollcommand=attach_scroll.set)
+        attachments = list(self.temp_attachments or [])
+        if include_pdf:
+            pdf_path = None
+            if self.current_pdf_path and os.path.exists(self.current_pdf_path):
+                pdf_path = self.current_pdf_path
+            else:
+                try:
+                    if booking_id:
+                        booking = self.booking_mgr.get_booking_by_id(booking_id)
+                        if not booking:
+                            for rec in (self.booking_mgr.booked_out or []):
+                                if rec.get("id") == booking_id:
+                                    booking = rec
+                                    break
+                        if booking:
+                            ch = self.booking_mgr.compute_charge(booking)
+                            safe_name = booking.get('name', 'unknown').replace(' ', '_')
+                            pdf_path = os.path.join(BOOKINGS_DIR, f"booking_{safe_name}.pdf")
+                            try:
+                                generate_booking_pdf_form(booking, ch, pdf_path)
+                            except Exception:
+                                pdf_path = None
+                            if pdf_path and os.path.exists(pdf_path):
+                                self.current_pdf_path = pdf_path
+                except Exception:
+                    pdf_path = None
+            if pdf_path and os.path.exists(pdf_path):
+                if pdf_path not in attachments:
+                    attachments.insert(0, pdf_path)
+        for p in attachments:
+            attach_listbox.insert("end", p)
+        def add_attachments():
+            paths = filedialog.askopenfilenames(title="Select attachment files")
+            if not paths:
+                return
+            for p in paths:
+                if p and p not in attachments:
+                    attachments.append(p)
+                    attach_listbox.insert("end", p)
+        def remove_selected_attachment():
+            sel = attach_listbox.curselection()
+            if not sel:
+                return
+            idx = sel[0]
+            try:
+                attachments.pop(idx)
+                attach_listbox.delete(idx)
+            except Exception:
+                pass
+        btn_attach_frame = ttk.Frame(frame)
+        btn_attach_frame.grid(row=7, column=1, columnspan=3, sticky="w", padx=5, pady=(0, 10))
+        ttk.Button(btn_attach_frame, text="Add...", command=add_attachments).pack(side="left", padx=5)
+        ttk.Button(btn_attach_frame, text="Remove", command=remove_selected_attachment).pack(side="left", padx=5)
+        action_frame = ttk.Frame(frame)
+        action_frame.grid(row=8, column=0, columnspan=4, pady=10)
+        def do_send():
+            to_val = to_var.get().strip()
+            cc_val = cc_var.get().strip()
+            bcc_val = bcc_var.get().strip()
+            from_val = from_var.get().strip()
+            subj = subject_var.get().strip()
+            body = body_text.get("1.0", "end").strip()
+            to_list = _normalize_addresses(to_val)
+            cc_list = _normalize_addresses(cc_val)
+            bcc_list = _normalize_addresses(bcc_val)
+            if not to_list:
+                messagebox.showerror("Validation", "Please specify at least one recipient in To.")
+                return
+            invalid = [a for a in (to_list + cc_list + bcc_list) if not is_valid_email_address(a)]
+            if invalid:
+                messagebox.showerror("Validation", f"Invalid email address(es): {', '.join(invalid)}")
+                return
+            try:
+                success, error = send_email_and_log(self.booking_mgr.email_config, from_val or None, to_list, cc_list, bcc_list, subj or "(no subject)", body, attachments, booking_id, self.current_user)
+                if success:
+                    messagebox.showinfo("Email", f"Email sent to: {', '.join(to_list + cc_list + bcc_list)}")
+                    dlg.destroy()
+                else:
+                    messagebox.showerror("Email", f"Failed to send email. {error or ''}")
+            except Exception as e:
+                messagebox.showerror("Email Error", str(e))
+        ttk.Button(action_frame, text="Send", command=do_send).pack(side="left", padx=5)
+        ttk.Button(action_frame, text="Cancel", command=dlg.destroy).pack(side="right", padx=5)
+        dlg.transient(self)
+        dlg.grab_set()
+        self.wait_window(dlg)
+
+    def _send_email_confirmation(self):
+        if not self.current_booking_id:
+            messagebox.showwarning("Email", "Please save booking first")
+            return
+        booking = self.booking_mgr.get_booking_by_id(self.current_booking_id)
+        if not booking:
+            for rec in (self.booking_mgr.booked_out or []):
+                if rec.get("id") == self.current_booking_id:
+                    booking = rec
+                    break
+        if not booking:
+            messagebox.showwarning("Email", "Booking not found")
+            return
+        default_to = booking.get("email", "").strip()
+        charge = self.booking_mgr.compute_charge(booking)
+        default_subject = f"AFMDW Booking Confirmation - {booking.get('name','')}"
+        default_body = (
+            f"Dear {booking.get('name','')},\n\n"
+            f"Your booking has been confirmed.\n\n"
+            f"Booking Details:\n"
+            f"Room Type: {booking.get('room_type','')}\n"
+            f"From: {booking.get('from_date','')}\n"
+            f"To: {booking.get('to_date','')}\n"
+            f"Days: {charge['days']}\n"
+            f"Authority Number: {booking.get('authority_number','N/A')}\n\n"
+            f"Total: R{charge['total_stay']:.2f}\n\n"
+            f"Regards,\nAFMDW Management"
+        )
+        pdf_path = None
+        try:
+            if self.current_pdf_path and os.path.exists(self.current_pdf_path):
+                pdf_path = self.current_pdf_path
+            else:
+                safe_name = booking.get('name', 'unknown').replace(' ', '_')
+                pdf_path = os.path.join(BOOKINGS_DIR, f"booking_{safe_name}.pdf")
+                try:
+                    generate_booking_pdf_form(booking, charge, pdf_path)
+                except Exception:
+                    pdf_path = None
+                if pdf_path and os.path.exists(pdf_path):
+                    self.current_pdf_path = pdf_path
+        except Exception:
+            pdf_path = None
+        include_pdf = bool(pdf_path and os.path.exists(pdf_path))
+        self._compose_email_dialog(default_to=default_to, default_subject=default_subject, default_body=default_body, include_pdf=include_pdf, booking_id=booking.get("id"))
+    def _build_booking_form(self, parent):
+        canvas_widget = tk.Canvas(parent, height=350)
+        scrollbar = ttk.Scrollbar(parent, orient="vertical", command=canvas_widget.yview)
+        scrollable_frame = ttk.Frame(canvas_widget)
+        scrollable_frame.bind("<Configure>", lambda e: canvas_widget.configure(scrollregion=canvas_widget.bbox("all")))
+        canvas_widget.create_window((0, 0), window=scrollable_frame, anchor="nw")
+        canvas_widget.configure(yscrollcommand=scrollbar.set)
+        canvas_widget.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        form = ttk.Frame(scrollable_frame)
+        form.pack(fill="both", expand=True, padx=5, pady=5)
+        col1 = ttk.Frame(form); col2 = ttk.Frame(form); col3 = ttk.Frame(form)
+        col1.grid(row=0, column=0, sticky="nsew", padx=5)
+        col2.grid(row=0, column=1, sticky="nsew", padx=5)
+        col3.grid(row=0, column=2, sticky="nsew", padx=5)
+        form.columnconfigure(0, weight=1); form.columnconfigure(1, weight=1); form.columnconfigure(2, weight=1)
+        
+        # Column 1 - Personal Details
+        row = 0
+        ttk.Label(col1, text="PERSONAL DETAILS", font=("Helvetica", 9, "bold")).grid(row=row, column=0, columnspan=2, sticky="w", pady=(0,5))
+        row += 1
+        for label, var_name in [
+            ("Name:", "name_var"),
+            ("Force No:", "force_no_var"),
+            ("Authority No:", "authority_number_var"),
+            ("Unit:", "unit_var"),
+            ("Rank:", "rank_var"),
+            ("Phone:", "phone_var"),
+            ("Email:", "email_var")
+        ]:
+            ttk.Label(col1, text=label, font=("Helvetica", 8)).grid(row=row, column=0, sticky="w", pady=2)
+            setattr(self, var_name, tk.StringVar())
+            ttk.Entry(col1, textvariable=getattr(self, var_name), width=28, font=("Helvetica", 8)).grid(row=row, column=1, sticky="w", pady=2)
+            row += 1
+        
+        # Column 2 - Booking Details
+        row = 0
+        ttk.Label(col2, text="BOOKING DETAILS", font=("Helvetica", 9, "bold")).grid(row=row, column=0, columnspan=2, sticky="w", pady=(0,5))
+        row += 1
+        ttk.Label(col2, text="Room Type:", font=("Helvetica", 8)).grid(row=row, column=0, sticky="w", pady=2)
+        self.room_type_var = tk.StringVar()
+        room_combo = ttk.Combobox(col2, textvariable=self.room_type_var, values=list(BEDS_PER_ROOMTYPE.keys()), state="readonly", width=26, font=("Helvetica", 8))
+        room_combo.grid(row=row, column=1, sticky="w", pady=2)
+        room_combo.bind("<<ComboboxSelected>>", lambda e: self._on_room_type_change())
+        row += 1
+        
+        # Bungalow Number (updated options, no name field)
+        self.bungalow_number_label = ttk.Label(col2, text="Bungalow No:*", font=("Helvetica", 8, "bold"), foreground="red")
+        self.bungalow_number_label.grid(row=row, column=0, sticky="w", pady=2); self.bungalow_number_label.grid_remove()
+        self.bungalow_number_var = tk.StringVar()
+        self.bungalow_number_combo = ttk.Combobox(col2, textvariable=self.bungalow_number_var, values=BUNGALOW_NUMBERS, width=26, font=("Helvetica",8))
+        self.bungalow_number_combo.grid(row=row, column=1, sticky="w", pady=2); self.bungalow_number_combo.grid_remove()
+        row += 1
+        
+        for label, var_name in [("From Date:", "from_date_var"), ("To Date:", "to_date_var")]:
+            ttk.Label(col2, text=label, font=("Helvetica", 8)).grid(row=row, column=0, sticky="w", pady=2)
+            if DateEntry:
+                date_widget = DateEntry(col2, width=26, date_pattern="yyyy-mm-dd", font=("Helvetica", 8))
+                date_widget.grid(row=row, column=1, sticky="w", pady=2)
+                date_widget.bind("<<DateEntrySelected>>", lambda e: self._calculate_quick())
+                setattr(self, var_name, date_widget)
+            else:
+                var = tk.StringVar(value=date.today().isoformat())
+                ttk.Entry(col2, textvariable=var, width=28, font=("Helvetica", 8)).grid(row=row, column=1, sticky="w", pady=2)
+                setattr(self, var_name, var)
+            row += 1
+        
+        ttk.Label(col2, text="Occupants:", font=("Helvetica", 8)).grid(row=row, column=0, sticky="w", pady=2)
+        self.occupants_var = tk.IntVar(value=1)
+        ttk.Spinbox(col2, from_=1, to=50, textvariable=self.occupants_var, width=26, font=("Helvetica", 8), command=self._calculate_quick).grid(row=row, column=1, sticky="w", pady=2)
+        row += 1
+        
+        ttk.Label(col2, text="Spouse Options:", font=("Helvetica", 8, "bold"), foreground="darkgreen").grid(row=row, column=0, columnspan=2, sticky="w", pady=(5,2))
+        row += 1
+        self.spouse_with_meals_var = tk.BooleanVar()
+        ttk.Checkbutton(col2, text="Spouse with meals (R31)", variable=self.spouse_with_meals_var, command=lambda: (self.spouse_without_meals_var.set(False) if self.spouse_with_meals_var.get() else None, self._calculate_quick())).grid(row=row, column=0, columnspan=2, sticky="w", pady=1)
+        row += 1
+        self.spouse_without_meals_var = tk.BooleanVar()
+        ttk.Checkbutton(col2, text="Spouse without meals (R21)", variable=self.spouse_without_meals_var, command=lambda: (self.spouse_with_meals_var.set(False) if self.spouse_without_meals_var.get() else None, self._calculate_quick())).grid(row=row, column=0, columnspan=2, sticky="w", pady=1)
+        row += 1
+        
+        self.casual_breakfast_var = tk.BooleanVar()
+        ttk.Checkbutton(col2, text=f"Casual breakfast only (R{CASUAL_BREAKFAST_PRICE:.0f})", variable=self.casual_breakfast_var, command=self._calculate_quick).grid(row=row, column=0, columnspan=2, sticky="w", pady=3)
+        row += 1
+        
+        self.meals_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(col2, text="Meals Included", variable=self.meals_var, command=self._calculate_quick).grid(row=row, column=1, sticky="w", pady=2)
+        row += 1
+        
+        ttk.Label(col2, text="Context:", font=("Helvetica", 8, "bold"), foreground="blue").grid(row=row, column=0, sticky="w", pady=2)
+        self.context_var = tk.StringVar(value="normal")
+        context_combo = ttk.Combobox(col2, textvariable=self.context_var, values=["normal","sport"], state="readonly", width=26, font=("Helvetica",8))
+        context_combo.grid(row=row, column=1, sticky="w", pady=2)
+        context_combo.bind("<<ComboboxSelected>>", lambda e: self._update_sport_controls())
+        row += 1
+        
+        ttk.Label(col2, text="Special:", font=("Helvetica", 8)).grid(row=row, column=0, sticky="w", pady=2)
+        self.special_request_var = tk.StringVar()
+        special_combo = ttk.Combobox(col2, textvariable=self.special_request_var, values=["","Sport groups","Caravan Stand","Tented accommodation"], width=26, font=("Helvetica",8))
+        special_combo.grid(row=row, column=1, sticky="w", pady=2)
+        special_combo.bind("<<ComboboxSelected>>", lambda e: self._update_sport_controls())
+        row += 1
+        
+        self.sport_standard_var = tk.BooleanVar()
+        self.sport_standard_check = ttk.Checkbutton(col2, text="Sport Standard", variable=self.sport_standard_var, command=self._calculate_quick)
+        self.sport_standard_check.grid(row=row, column=1, sticky="w", pady=2)
+        row += 1
+        
+        self.sport_standard_explanation = ttk.Label(col2, text="", font=("Helvetica",7), foreground="blue", wraplength=220)
+        self.sport_standard_explanation.grid(row=row, column=0, columnspan=2, sticky="w", pady=1)
+        row += 1
+        
+        # Column 3 - Diet & Actions
+        row = 0
+        ttk.Label(col3, text="SPECIAL DIET", font=("Helvetica", 9, "bold")).grid(row=row, column=0, columnspan=2, sticky="w", pady=(0,5))
+        row += 1
+        self.diet_selected_var = tk.BooleanVar()
+        ttk.Checkbutton(col3, text="Diet Required", variable=self.diet_selected_var, command=self._calculate_quick).grid(row=row, column=0, columnspan=2, sticky="w", pady=2)
+        row += 1
+        ttk.Label(col3, text="Price/day:", font=("Helvetica",8)).grid(row=row, column=0, sticky="w", pady=2)
+        self.diet_price_var = tk.DoubleVar(value=0.0)
+        diet_entry = ttk.Entry(col3, textvariable=self.diet_price_var, width=12, font=("Helvetica",8))
+        diet_entry.grid(row=row, column=1, sticky="w", pady=2)
+        diet_entry.bind('<KeyRelease>', lambda e: self._calculate_quick())
+        row += 1
+        self.diet_include_spouse_var = tk.BooleanVar()
+        ttk.Checkbutton(col3, text="Include spouse", variable=self.diet_include_spouse_var, command=self._calculate_quick).grid(row=row, column=0, columnspan=2, sticky="w", pady=2)
+        row += 1
+        ttk.Separator(col3, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=8)
+        row += 1
+        
+        ttk.Label(col3, text="ACTIONS", font=("Helvetica", 9, "bold")).grid(row=row, column=0, columnspan=2, sticky="w", pady=(0,3))
+        row += 1
+        btn_width = 18
+        for text, command in [
+            ("Calculate", self._calculate_quick),
+            ("Show Details", self._show_detailed_calculation),
+            ("Query", self._query_bookings),
+            ("Save", self._save_booking),
+            ("Edit Selected", self._edit_from_list),
+        ]:
+            ttk.Button(col3, text=text, command=command, width=btn_width).grid(row=row, column=0, columnspan=2, pady=1)
+            row += 1
+        
+        self.cancel_edit_btn = ttk.Button(col3, text="Cancel Edit", command=self._cancel_edit, width=btn_width, state="disabled")
+        self.cancel_edit_btn.grid(row=row, column=0, columnspan=2, pady=1); row += 1
+        self.delete_booking_btn = ttk.Button(col3, text="Delete", command=self._delete_current_booking, width=btn_width, state="disabled")
+        self.delete_booking_btn.grid(row=row, column=0, columnspan=2, pady=1); row += 1
+        ttk.Button(col3, text="New", command=self._new_booking, width=btn_width).grid(row=row, column=0, columnspan=2, pady=1); row += 1
+        ttk.Button(col3, text="Generate PDF", command=self._generate_pdf, width=btn_width).grid(row=row, column=0, columnspan=2, pady=1); row += 1
+        self.open_pdf_btn = ttk.Button(col3, text="Open PDF", command=self._open_booking_pdf, width=btn_width, state="disabled")
+        self.open_pdf_btn.grid(row=row, column=0, columnspan=2, pady=1); row += 1
+        self.print_pdf_btn = ttk.Button(col3, text="Print PDF", command=self._print_booking_pdf, width=btn_width, state="disabled")
+        self.print_pdf_btn.grid(row=row, column=0, columnspan=2, pady=1); row += 1
+        ttk.Button(col3, text="Send Email", command=self._send_email_confirmation, width=btn_width).grid(row=row, column=0, columnspan=2, pady=1); row += 1
+        ttk.Separator(col3, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=8); row += 1
+        ttk.Label(col3, text="TOTAL", font=("Helvetica", 9, "bold")).grid(row=row, column=0, columnspan=2, sticky="w", pady=(0,3)); row += 1
+        self.quick_total_label = ttk.Label(col3, text="R 0.00", font=("Helvetica", 12, "bold"), foreground="green")
+        self.quick_total_label.grid(row=row, column=0, columnspan=2, pady=5)
+        self._update_sport_controls()
+
+    def _on_room_type_change(self):
+        if self.room_type_var.get() == "Bungalow":
+            self.bungalow_number_label.grid(); self.bungalow_number_combo.grid()
+        else:
+            self.bungalow_number_label.grid_remove(); self.bungalow_number_combo.grid_remove()
+            self.bungalow_number_var.set("")
+        self._calculate_quick()
+        try:
+            self._refresh_horizontal_availability()
+        except Exception:
+            pass
+
+    def _update_sport_controls(self):
+        context = self.context_var.get()
+        special = self.special_request_var.get()
+        if special == "Sport groups":
+            self.sport_standard_check.config(state="normal")
+            if context == "sport":
+                self.sport_standard_explanation.config(text="Sport: Tick for R58/group/day. Untick for sport rates only.")
+            else:
+                self.sport_standard_explanation.config(text="Normal: Tick for R58/group/day. Untick for R58/person/day.")
+        else:
+            self.sport_standard_check.config(state="disabled")
+            self.sport_standard_var.set(False)
+            self.sport_standard_explanation.config(text="")
+        self._calculate_quick()
+    def _gather_form_booking(self):
+        if isinstance(self.from_date_var, tk.StringVar):
+            from_date_str = self.from_date_var.get()
+        else:
+            from_date_str = self.from_date_var.get_date().isoformat()
+        if isinstance(self.to_date_var, tk.StringVar):
+            to_date_str = self.to_date_var.get()
+        else:
+            to_date_str = self.to_date_var.get_date().isoformat()
+        has_spouse = self.spouse_with_meals_var.get() or self.spouse_without_meals_var.get()
+        spouse_meals_option = "with_meals" if self.spouse_with_meals_var.get() else "without_meals"
+        return {
+            "name": getattr(self, "name_var", tk.StringVar()).get().strip(),
+            "force_no": getattr(self, "force_no_var", tk.StringVar()).get().strip() if hasattr(self, "force_no_var") else "",
+            "authority_number": getattr(self, "authority_number_var", tk.StringVar()).get().strip() if hasattr(self, "authority_number_var") else "",
+            "unit": getattr(self, "unit_var", tk.StringVar()).get().strip() if hasattr(self, "unit_var") else "",
+            "rank": getattr(self, "rank_var", tk.StringVar()).get().strip() if hasattr(self, "rank_var") else "",
+            "phone": getattr(self, "phone_var", tk.StringVar()).get().strip() if hasattr(self, "phone_var") else "",
+            "email": getattr(self, "email_var", tk.StringVar()).get().strip() if hasattr(self, "email_var") else "",
+            "room_type": self.room_type_var.get(),
+            "bungalow_number": getattr(self, "bungalow_number_var", tk.StringVar()).get().strip() if hasattr(self, "bungalow_number_var") else "",
+            "from_date": from_date_str,
+            "to_date": to_date_str,
+            "occupants": int(getattr(self, "occupants_var", tk.IntVar(value=1)).get()),
+            "spouse": has_spouse,
+            "spouse_meals_option": spouse_meals_option,
+            "meals": bool(getattr(self, "meals_var", tk.BooleanVar(value=True)).get()),
+            "context": getattr(self, "context_var", tk.StringVar(value="normal")).get(),
+            "special_request": getattr(self, "special_request_var", tk.StringVar()).get(),
+            "sport_standard": bool(getattr(self, "sport_standard_var", tk.BooleanVar()).get()),
+            "diet_selected": bool(getattr(self, "diet_selected_var", tk.BooleanVar()).get()),
+            "diet_price": float(getattr(self, "diet_price_var", tk.DoubleVar(value=0.0)).get()),
+            "diet_include_spouse": bool(getattr(self, "diet_include_spouse_var", tk.BooleanVar()).get()),
+            "casual_breakfast": bool(getattr(self, "casual_breakfast_var", tk.BooleanVar()).get()),
+            "created_by": self.current_user,
+            "attachments": list(self.temp_attachments or [])
+        }
+
+    def _calculate_quick(self):
+        try:
+            booking = self._gather_form_booking()
+            if booking["room_type"] and booking["from_date"] and booking["to_date"]:
+                charge = self.booking_mgr.compute_charge(booking)
+                self.quick_total_label.config(text=f"R {charge['total_stay']:.2f}")
+            else:
+                self.quick_total_label.config(text="R 0.00")
+        except Exception:
+            self.quick_total_label.config(text="R 0.00")
+
+    def _show_detailed_calculation(self):
+        booking = self._gather_form_booking()
+        if not booking["name"] or not booking["room_type"]:
+            messagebox.showwarning("Calculate", "Name and Room Type required")
+            return
+        if booking["room_type"] == "Bungalow" and not booking.get("bungalow_number"):
+            messagebox.showerror("Validation Error", "Bungalow Number required!")
+            return
+        charge = self.booking_mgr.compute_charge(booking)
+        dlg = tk.Toplevel(self)
+        dlg.title("Detailed Calculation")
+        dlg.geometry("800x600")
+        calc_text = tk.Text(dlg, font=("Courier", 9), wrap="none")
+        calc_text.pack(fill="both", expand=True, padx=10, pady=10)
+        lines = [
+            "=" * 60,
+            "         AFMDW BOOKING CALCULATION",
+            "=" * 60,
+            "",
+            "GUEST INFORMATION:",
+            f"  Name:          {booking['name']}",
+            f"  Force No:      {booking.get('force_no', 'N/A')}",
+            f"  Authority No:  {booking.get('authority_number', 'N/A')}",
+            f"  Unit:          {booking.get('unit', 'N/A')}",
+            f"  Rank:          {booking.get('rank', 'N/A')}",
+            "",
+            "BOOKING DETAILS:",
+            f"  Room Type:  {booking['room_type']}"
+        ]
+        if booking['room_type'] == 'Bungalow':
+            lines.append(f"  Bungalow Number: {booking.get('bungalow_number', 'N/A')}")
+        lines.extend([
+            f"  Check-in:   {booking['from_date']}",
+            f"  Check-out:  {booking['to_date']}",
+            f"  Days:       {charge['days']}",
+            f"  Occupants:  {booking['occupants']}",
+            f"  Spouse:     {'Yes' if booking.get('spouse', False) else 'No'}"
+        ])
+        if booking.get('spouse'):
+            if booking.get('spouse_meals_option') == "with_meals":
+                meals_status = "Spouse with meals (R31)"
+            else:
+                meals_status = "Spouse without meals (R21)"
+            lines.append(f"  Spouse Meals: {meals_status}")
+        if booking.get("casual_breakfast"):
+            lines.append(f"  Casual breakfast: R{CASUAL_BREAKFAST_PRICE:.2f}/person/day")
+        lines.extend([
+            "",
+            "RATE BREAKDOWN:",
+            f"  Base rate (per person/night):        R {charge['per_person_per_day']:>8.2f}"
+        ])
+        if charge.get('casual_breakfast_per_person', 0) > 0:
+            lines.append(f"  Casual breakfast (per person/night): R {charge['casual_breakfast_per_person']:>8.2f}")
+        if charge.get('sport_charge_mode'):
+            mode = charge.get('sport_charge_mode')
+            if mode == 'per_group':
+                lines.append(f"  Sport Standard (per group/night):     R {charge['special_per_booking_per_day']:>8.2f}")
+            else:
+                lines.append(f"  Sport Standard (per person/night):    R {charge['special_per_person_extra']:>8.2f}")
+        lines.append(f"  Subtotal occupants per night:         R {charge['occupants_total_per_day']:>8.2f}")
+        if booking.get('spouse', False):
+            lines.append(f"  Spouse per day:                       R {charge['spouse_per_day']:>8.2f}")
+            lines.append(f"  Spouse total per night:               R {charge['spouse_total_per_day']:>8.2f}")
+        if charge.get('diet_total_per_day', 0) > 0:
+            lines.append(f"  Special diet (x{charge['diet_recipients']}/night):       R {charge['diet_total_per_day']:>8.2f}")
+        lines.extend([
+            "  " + "-" * 56,
+            f"  Total per night:                      R {charge['total_per_day']:>8.2f}",
+            f"  Number of nights:                     x {charge['days']:>8}",
+            "  " + "=" * 56,
+            f"  TOTAL AMOUNT:                         R {charge['total_stay']:>8.2f}",
+            "  " + "=" * 56
+        ])
+        calc_text.insert("1.0", "\n".join(lines))
+        calc_text.config(state="disabled")
+        ttk.Button(dlg, text="Close", command=dlg.destroy).pack(pady=10)
+    def _save_booking(self):
+        booking = self._gather_form_booking()
+        if not booking["name"] or not booking["room_type"]:
+            messagebox.showwarning("Save", "Name and Room Type required")
+            return
+        if booking["room_type"] == "Bungalow":
+            if not booking.get("bungalow_number"):
+                messagebox.showerror("Validation Error", "Bungalow Number required!")
+                return
+        charge = self.booking_mgr.compute_charge(booking)
+        exclude_id = self.current_booking_id if self.current_booking_id else None
+        avail = self.booking_mgr.beds_available(booking["room_type"], booking["from_date"], booking["to_date"], exclude_id)
+        if avail == 0:
+            messagebox.showerror("Room Fully Booked", f"❌ {booking['room_type']} is FULLY BOOKED!\n\nNo beds available from {booking['from_date']} to {booking['to_date']}.\n\nPlease select different dates or another room type.")
+            return
+        is_valid, error_msg = self.booking_mgr.validate_occupants_against_beds(booking, exclude_id)
+        if not is_valid:
+            messagebox.showerror("Exceeding Maximum Capacity", error_msg)
+            return
+        if charge['beds_used'] > avail:
+            if not messagebox.askyesno("Limited Availability", f"Only {avail} bed(s) available in {booking['room_type']}.\n\nYour booking requires {charge['beds_used']} bed(s).\n\nContinue anyway?"):
+                return
+        if self.current_booking_id:
+            booking["id"] = self.current_booking_id
+            if self.booking_mgr.update_booking(self.current_booking_id, booking):
+                messagebox.showinfo("Updated", "Booking updated successfully")
+                try:
+                    b = self.booking_mgr.get_booking_by_id(self.current_booking_id)
+                    if b:
+                        ch = self.booking_mgr.compute_charge(b)
+                        safe_name = b.get('name', 'unknown').replace(' ', '_')
+                        pdf_path = os.path.join(BOOKINGS_DIR, f"booking_{safe_name}.pdf")
+                        try:
+                            generate_booking_pdf_form(b, ch, pdf_path)
+                            self.current_pdf_path = pdf_path
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                self._new_booking()
+            else:
+                messagebox.showerror("Error", "Failed to update booking")
+        else:
+            saved = self.booking_mgr.add_booking(booking)
+            self.current_booking_id = saved["id"]
+            self.delete_booking_btn.config(state="normal")
+            messagebox.showinfo("Saved", f"Booking created: {saved['id']}")
+            try:
+                b = saved
+                ch = self.booking_mgr.compute_charge(b)
+                safe_name = b.get('name', 'unknown').replace(' ', '_')
+                pdf_path = os.path.join(BOOKINGS_DIR, f"booking_{safe_name}.pdf")
+                try:
+                    generate_booking_pdf_form(b, ch, pdf_path)
+                    self.current_pdf_path = pdf_path
+                except Exception:
+                    self.current_pdf_path = None
+            except Exception:
+                self.current_pdf_path = None
+        self._refresh_list()
+        try:
+            self._refresh_horizontal_availability()
+        except Exception:
+            pass
+
+    def _query_bookings(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("Query Bookings")
+        dlg.geometry("900x600")
+        search_frame = ttk.Frame(dlg)
+        search_frame.pack(side="top", fill="x", padx=10, pady=10)
+        ttk.Label(search_frame, text="Search by Name:").pack(side="left", padx=5)
+        search_var = tk.StringVar()
+        ttk.Entry(search_frame, textvariable=search_var, width=30).pack(side="left", padx=5)
+        results_frame = ttk.Frame(dlg)
+        results_frame.pack(side="top", fill="both", expand=True, padx=10, pady=10)
+        columns = ("Name", "Force No", "Room Type", "From", "To", "Context", "Total")
+        results_tree = ttk.Treeview(results_frame, columns=columns, show="headings")
+        for col in columns:
+            results_tree.heading(col, text=col)
+            results_tree.column(col, width=120)
+        scrollbar = ttk.Scrollbar(results_frame, orient="vertical", command=results_tree.yview)
+        results_tree.configure(yscrollcommand=scrollbar.set)
+        results_tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        def do_search():
+            for item in results_tree.get_children():
+                results_tree.delete(item)
+            query = search_var.get().strip()
+            results = self.booking_mgr.find_by_name(query) if query else self.booking_mgr.bookings
+            for b in results:
+                charge = self.booking_mgr.compute_charge(b)
+                results_tree.insert("", "end", values=(
+                    b.get("name", ""),
+                    b.get("force_no", ""),
+                    b.get("room_type", ""),
+                    b.get("from_date", ""),
+                    b.get("to_date", ""),
+                    b.get("context", "normal").title(),
+                    f"R{charge['total_stay']:.2f}"
+                ))
+        def load_selected():
+            selected = results_tree.selection()
+            if selected:
+                name = results_tree.item(selected[0])["values"][0]
+                bookings = self.booking_mgr.find_by_name(name)
+                if bookings:
+                    self.current_booking_id = bookings[0].get("id")
+                    self._load_booking_into_form(bookings[0])
+                    self.is_edit_mode = True
+                    try:
+                        self.cancel_edit_btn.config(state="normal")
+                        self.delete_booking_btn.config(state="normal")
+                    except Exception:
+                        pass
+                    dlg.destroy()
+                    messagebox.showinfo("Loaded", "Booking loaded into form")
+        ttk.Button(search_frame, text="Search", command=do_search).pack(side="left", padx=5)
+        ttk.Button(search_frame, text="Load Selected", command=load_selected).pack(side="left", padx=5)
+        ttk.Button(search_frame, text="Show All", command=do_search).pack(side="left", padx=5)
+        do_search()
+
+    def _edit_from_list(self):
+        selected = self.tree.selection()
+        if not selected:
+            messagebox.showwarning("Edit", "No booking selected")
+            return
+        booking = self.booking_mgr.get_booking_by_id(selected[0])
+        if not booking:
+            messagebox.showwarning("Edit", "Booking not found")
+            return
+        self.current_booking_id = selected[0]
+        self.is_edit_mode = True
+        self._load_booking_into_form(booking)
+        self.cancel_edit_btn.config(state="normal")
+        self.delete_booking_btn.config(state="normal")
+        messagebox.showinfo("Edit Mode", "Booking loaded. Make changes and click 'Save'.")
+
+    def _cancel_edit(self):
+        if messagebox.askyesno("Cancel Edit", "Discard changes?"):
+            self._new_booking()
+
+    def _delete_current_booking(self):
+        if not self.current_booking_id:
+            messagebox.showwarning("Delete", "No booking loaded")
+            return
+        booking = self.booking_mgr.get_booking_by_id(self.current_booking_id)
+        if not booking:
+            messagebox.showwarning("Delete", "Booking not found")
+            return
+        if messagebox.askyesno("Confirm Delete", f"Delete booking for {booking.get('name', 'Unknown')}?\n\nThis action cannot be undone."):
+            self.booking_mgr.delete_booking(self.current_booking_id)
+            self._refresh_list()
+            try:
+                self._refresh_horizontal_availability()
+            except Exception:
+                pass
+            messagebox.showinfo("Deleted", "Booking deleted successfully")
+            self._new_booking()
+
+    def _new_booking(self):
+        self.current_booking_id = None
+        self.is_edit_mode = False
+        self.current_pdf_path = None
+        for var in [
+            'name_var', 'force_no_var', 'authority_number_var', 'unit_var',
+            'rank_var', 'phone_var', 'email_var', 'room_type_var',
+            'bungalow_number_var'
+        ]:
+            if hasattr(self, var):
+                try:
+                    getattr(self, var).set("")
+                except Exception:
+                    pass
+        try: self.occupants_var.set(1)
+        except Exception: pass
+        try: self.spouse_with_meals_var.set(False)
+        except Exception: pass
+        try: self.spouse_without_meals_var.set(False)
+        except Exception: pass
+        try: self.meals_var.set(True)
+        except Exception: pass
+        try: self.context_var.set("normal")
+        except Exception: pass
+        try: self.special_request_var.set("")
+        except Exception: pass
+        try: self.sport_standard_var.set(False)
+        except Exception: pass
+        try: self.diet_selected_var.set(False)
+        except Exception: pass
+        try: self.diet_price_var.set(0.0)
+        except Exception: pass
+        try: self.diet_include_spouse_var.set(False)
+        except Exception: pass
+        try: self.casual_breakfast_var.set(False)
+        except Exception: pass
+        for widget in [getattr(self, "bungalow_number_label", None), getattr(self, "bungalow_number_combo", None)]:
+            try:
+                if widget:
+                    widget.grid_remove()
+            except Exception:
+                pass
+        try:
+            self.quick_total_label.config(text="R 0.00")
+        except Exception:
+            pass
+        try:
+            self.cancel_edit_btn.config(state="disabled")
+            self.delete_booking_btn.config(state="disabled")
+            self.open_pdf_btn.config(state="disabled")
+            self.print_pdf_btn.config(state="disabled")
+        except Exception:
+            pass
+        try:
+            self.sport_standard_explanation.config(text="")
+        except Exception:
+            pass
+        self.temp_attachments = []
+        self._update_sport_controls()
+
+    def _load_booking_into_form(self, booking):
+        for key, var in [
+            ("name", "name_var"), ("force_no", "force_no_var"),
+            ("authority_number", "authority_number_var"),
+            ("unit", "unit_var"), ("rank", "rank_var"),
+            ("phone", "phone_var"), ("email", "email_var"),
+            ("room_type", "room_type_var"), ("bungalow_number", "bungalow_number_var")
+        ]:
+            try:
+                getattr(self, var).set(booking.get(key, ""))
+            except Exception:
+                pass
+        if booking.get("room_type") == "Bungalow":
+            for widget in [self.bungalow_number_label, self.bungalow_number_combo]:
+                try:
+                    widget.grid()
+                except Exception:
+                    pass
+        if DateEntry:
+            try:
+                self.from_date_var.set_date(datetime.fromisoformat(booking.get("from_date", "")).date())
+                self.to_date_var.set_date(datetime.fromisoformat(booking.get("to_date", "")).date())
+            except Exception:
+                pass
+        else:
+            try:
+                self.from_date_var.set(booking.get("from_date", ""))
+                self.to_date_var.set(booking.get("to_date", ""))
+            except Exception:
+                pass
+        try:
+            self.occupants_var.set(booking.get("occupants", 1))
+        except Exception:
+            pass
+        has_spouse = bool(booking.get("spouse", False))
+        spouse_meals = booking.get("spouse_meals_option", "with_meals")
+        if has_spouse:
+            if spouse_meals == "with_meals":
+                self.spouse_with_meals_var.set(True)
+                self.spouse_without_meals_var.set(False)
+            else:
+                self.spouse_with_meals_var.set(False)
+                self.spouse_without_meals_var.set(True)
+        else:
+            try:
+                self.spouse_with_meals_var.set(False)
+                self.spouse_without_meals_var.set(False)
+            except Exception:
+                pass
+        try:
+            self.meals_var.set(bool(booking.get("meals", True)))
+            self.context_var.set(booking.get("context", "normal"))
+            self.special_request_var.set(booking.get("special_request", ""))
+            self.sport_standard_var.set(bool(booking.get("sport_standard", False)))
+            self.diet_selected_var.set(bool(booking.get("diet_selected", False)))
+            self.diet_price_var.set(float(booking.get("diet_price", 0.0)))
+            self.diet_include_spouse_var.set(bool(booking.get("diet_include_spouse", False)))
+            self.casual_breakfast_var.set(bool(booking.get("casual_breakfast", False)))
+        except Exception:
+            pass
+        self.temp_attachments = booking.get("attachments", []) or []
+        self._update_sport_controls()
+        self._calculate_quick()
+
+    def _generate_pdf(self):
+        if not self.current_booking_id:
+            booking = self._gather_form_booking()
+            if not booking["name"] or not booking["room_type"]:
+                messagebox.showwarning("PDF", "Please save the booking first")
+                return
+            if booking["room_type"] == "Bungalow" and not booking.get("bungalow_number"):
+                messagebox.showerror("Validation Error", "Bungalow Number required!")
+                return
+            saved = self.booking_mgr.add_booking(booking)
+            self.current_booking_id = saved["id"]
+            self._refresh_list()
+        booking = self.booking_mgr.get_booking_by_id(self.current_booking_id)
+        if not booking:
+            messagebox.showwarning("PDF", "Booking not found")
+            return
+        charge = self.booking_mgr.compute_charge(booking)
+        safe_name = booking.get('name', 'unknown').replace(' ', '_')
+        path = os.path.join(BOOKINGS_DIR, f"booking_{safe_name}.pdf")
+        try:
+            generate_booking_pdf_form(booking, charge, path)
+            self.current_pdf_path = path
+            self.open_pdf_btn.config(state="normal")
+            self.print_pdf_btn.config(state="normal")
+            messagebox.showinfo("PDF", f"PDF generated:\n{path}")
+        except Exception as e:
+            messagebox.showerror("PDF Error", str(e))
+
+    def _open_booking_pdf(self):
+        if not self.current_pdf_path or not os.path.exists(self.current_pdf_path):
+            messagebox.showwarning("Open PDF", "No PDF available. Generate PDF first.")
+            return
+        try:
+            ok = open_file(self.current_pdf_path)
+            if not ok:
+                messagebox.showerror("Open", "Failed to open PDF")
+        except Exception as e:
+            messagebox.showerror("Error", f"Could not open PDF: {e}")
+
+    def _print_booking_pdf(self):
+        if not self.current_pdf_path or not os.path.exists(self.current_pdf_path):
+            messagebox.showwarning("Print PDF", "No PDF available to print. Generate PDF first.")
+            return
+        try:
+            ok = print_file(self.current_pdf_path)
+            if ok:
+                messagebox.showinfo("Print", "Print command issued.")
+            else:
+                messagebox.showerror("Print", "Failed to print or printing not supported on this platform.")
+        except Exception as e:
+            messagebox.showerror("Print Error", str(e))
+
+    def _build_bookings_list(self, parent):
+        toolbar = ttk.Frame(parent); toolbar.pack(side="top", fill="x", pady=2)
+        ttk.Button(toolbar, text="Refresh", command=self._refresh_list, width=10).pack(side="left", padx=2)
+        ttk.Button(toolbar, text="Delete", command=self._delete_selected, width=10).pack(side="left", padx=2)
+        ttk.Button(toolbar, text="Book Out", command=self._bookout_selected, width=10).pack(side="left", padx=2)
+        tree_frame = ttk.Frame(parent); tree_frame.pack(side="top", fill="both", expand=True, pady=2)
+        columns = ("Name", "Room", "From", "To", "Context")
+        self.tree = ttk.Treeview(tree_frame, columns=columns, show="headings", selectmode="browse", height=5)
+        for col in columns:
+            self.tree.heading(col, text=col); self.tree.column(col, width=100)
+        scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        self._refresh_list()
+
+    def _refresh_list(self):
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for b in self.booking_mgr.bookings:
+            self.tree.insert("", "end", iid=b["id"], values=(
+                b.get("name", ""),
+                b.get("room_type", ""),
+                b.get("from_date", ""),
+                b.get("to_date", ""),
+                b.get("context", "normal").title()
+            ))
+
+    def _delete_selected(self):
+        selected = self.tree.selection()
+        if not selected:
+            messagebox.showwarning("Delete", "No booking selected")
+            return
+        booking = self.booking_mgr.get_booking_by_id(selected[0])
+        if booking:
+            if not messagebox.askyesno("Delete Confirmation", f"Delete booking for {booking.get('name', 'Unknown')}?"):
+                return
+        self.booking_mgr.delete_booking(selected[0])
+        self._refresh_list()
+        try:
+            self._refresh_horizontal_availability()
+        except Exception:
+            pass
+        messagebox.showinfo("Deleted", "Booking deleted")
+
+    def _bookout_selected(self):
+        selected = self.tree.selection()
+        if not selected:
+            messagebox.showwarning("Book Out", "No booking selected")
+            return
+        if messagebox.askyesno("Book Out", "Mark this booking as booked out?"):
+            self.booking_mgr.bookout(selected[0], by_user=self.current_user)
+            self._refresh_list()
+            try:
+                self._refresh_horizontal_availability()
+            except Exception:
+                pass
+            messagebox.showinfo("Booked Out", "Booking moved to booked-out records")
+    def _build_horizontal_availability(self, parent):
+        controls_frame = ttk.Frame(parent); controls_frame.pack(side="top", fill="x", pady=3)
+        ttk.Label(controls_frame, text="From:", font=("Helvetica", 8)).pack(side="left", padx=3)
+        if DateEntry:
+            self.avail_from_date = DateEntry(controls_frame, width=10, date_pattern="yyyy-mm-dd", font=("Helvetica", 8)); self.avail_from_date.pack(side="left", padx=3)
+        else:
+            self.avail_from_date = tk.StringVar(value=date.today().isoformat()); ttk.Entry(controls_frame, textvariable=self.avail_from_date, width=10, font=("Helvetica", 8)).pack(side="left", padx=3)
+        ttk.Label(controls_frame, text="To:", font=("Helvetica", 8)).pack(side="left", padx=3)
+        if DateEntry:
+            self.avail_to_date = DateEntry(controls_frame, width=10, date_pattern="yyyy-mm-dd", font=("Helvetica", 8)); self.avail_to_date.pack(side="left", padx=3)
+        else:
+            self.avail_to_date = tk.StringVar(value=(date.today() + timedelta(days=1)).isoformat()); ttk.Entry(controls_frame, textvariable=self.avail_to_date, width=10, font=("Helvetica", 8)).pack(side="left", padx=3)
+        ttk.Button(controls_frame, text="Refresh", command=self._refresh_horizontal_availability, width=10).pack(side="left", padx=5)
+        tiles_container = ttk.Frame(parent); tiles_container.pack(side="top", fill="both", expand=True, pady=3)
+        canvas_widget = tk.Canvas(tiles_container, height=110)
+        h_scrollbar = ttk.Scrollbar(tiles_container, orient="horizontal", command=canvas_widget.xview)
+        self.h_tiles_frame = ttk.Frame(canvas_widget)
+        self.h_tiles_frame.bind("<Configure>", lambda e: canvas_widget.configure(scrollregion=canvas_widget.bbox("all")))
+        canvas_widget.create_window((0, 0), window=self.h_tiles_frame, anchor="nw")
+        canvas_widget.configure(xscrollcommand=h_scrollbar.set)
+        canvas_widget.pack(side="top", fill="both", expand=True)
+        h_scrollbar.pack(side="bottom", fill="x")
+        self._refresh_horizontal_availability()
+
+    def _refresh_horizontal_availability(self):
+        for w in self.h_tiles_frame.winfo_children():
+            w.destroy()
+        if DateEntry:
+            from_date = self.avail_from_date.get_date().isoformat()
+            to_date = self.avail_to_date.get_date().isoformat()
+        else:
+            if isinstance(self.avail_from_date, tk.StringVar):
+                from_date = self.avail_from_date.get()
+            else:
+                from_date = self.avail_from_date
+            if isinstance(self.avail_to_date, tk.StringVar):
+                to_date = self.avail_to_date.get()
+            else:
+                to_date = self.avail_to_date
+        try:
+            availability = self.booking_mgr.get_all_room_availability(from_date, to_date)
+            defect_rooms = set([r.strip().lower() for r in self.jobcard_mgr.rooms_with_open_jobcards()]) if self.jobcard_mgr else set()
+            for col, (room_type, info) in enumerate(availability.items()):
+                total = info["total"]
+                available = info["available"]
+                booked = info["booked"]
+                tile_frame = tk.Frame(self.h_tiles_frame, relief="raised", borderwidth=2, width=140, height=90)
+                tile_frame.grid(row=0, column=col, padx=3, pady=3)
+                tile_frame.grid_propagate(False)
+                short_name = room_type if len(room_type) <= 12 else (room_type[:11] + "…")
+                tk.Label(tile_frame, text=short_name, font=("Helvetica", 8, "bold"), anchor="center").pack(pady=1)
+                normalized_rt = (room_type or "").strip().lower()
+                is_defect = normalized_rt in defect_rooms
+                if is_defect:
+                    badge = tk.Label(tile_frame, text="DEFECT", bg="#d9534f", fg="white", font=("Helvetica", 8, "bold"))
+                    badge.place(relx=1.0, rely=0.0, anchor="ne", x=-4, y=4)
+                if available == 0:
+                    status, bg_color, fg_color = "FULLY BOOKED", "#ff0000", "white"
+                elif room_type == "Havard" and available > 0:
+                    status, bg_color, fg_color = "Available", "#6bcf7f", "white"
+                elif available <= 2:
+                    status, bg_color, fg_color = "Limited", "#ffd93d", "black"
+                else:
+                    status, bg_color, fg_color = "Available", "#6bcf7f", "white"
+                status_frame = tk.Frame(tile_frame, bg=bg_color, height=18)
+                status_frame.pack(fill="x", padx=2, pady=1)
+                tk.Label(status_frame, text=status, bg=bg_color, fg=fg_color, font=("Helvetica", 8, "bold")).pack()
+                tk.Label(tile_frame, text=f"Beds: {available}/{total}", font=("Helvetica", 9, "bold")).pack(pady=2)
+                tk.Label(tile_frame, text=f"Booked: {booked}", font=("Helvetica", 8), foreground="red").pack()
+        except Exception as e:
+            tk.Label(self.h_tiles_frame, text=f"Error: {e}", foreground="red", font=("Helvetica", 8)).grid(row=0, column=0, padx=5, pady=5)
+    def _export_csv(self):
+        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")], initialdir=BOOKINGS_DIR)
+        if path:
+            try:
+                self.booking_mgr.export_bookings_csv(path)
+                messagebox.showinfo("Export", f"Exported to {path}")
+            except Exception as e:
+                messagebox.showerror("Export Error", str(e))
+
+    def _export_excel(self):
+        path = filedialog.asksaveasfilename(defaultextension=".xlsx", filetypes=[("Excel", "*.xlsx")], initialdir=BOOKINGS_DIR)
+        if path:
+            try:
+                self.booking_mgr.export_bookings_excel(path)
+                messagebox.showinfo("Export", f"Exported to {path}")
+            except Exception as e:
+                messagebox.showerror("Export Error", str(e))
+
+    def _import_bookings(self):
+        path = filedialog.askopenfilename(title="Select CSV file", initialdir=BOOKINGS_DIR, filetypes=[("CSV files", "*.csv"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            success, errors = self.booking_mgr.import_bookings_from_csv(path)
+            self._refresh_list()
+            try:
+                self._refresh_horizontal_availability()
+            except Exception:
+                pass
+            messagebox.showinfo("Import Complete", f"Imported: {success} bookings\nErrors: {errors}")
+        except Exception as e:
+            messagebox.showerror("Import Error", str(e))
+
+    def _generate_monthly_report(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("Generate Monthly Report")
+        dlg.geometry("400x220")
+        ttk.Label(dlg, text="Year:").grid(row=0, column=0, sticky="e", padx=10, pady=10)
+        year_var = tk.IntVar(value=datetime.now().year)
+        ttk.Entry(dlg, textvariable=year_var).grid(row=0, column=1, padx=10, pady=10)
+        ttk.Label(dlg, text="Month:").grid(row=1, column=0, sticky="e", padx=10, pady=10)
+        month_var = tk.IntVar(value=datetime.now().month)
+        ttk.Spinbox(dlg, from_=1, to=12, textvariable=month_var).grid(row=1, column=1, padx=10, pady=10)
+        filepath_var = tk.StringVar(value="")
+        def do_generate():
+            try:
+                filepath = self.booking_mgr.generate_monthly_report(year_var.get(), month_var.get(), REPORTS_DIR)
+                filepath_var.set(filepath)
+                messagebox.showinfo("Report", f"Report generated:\n{filepath}")
+                try:
+                    open_file(filepath)
+                except Exception:
+                    pass
+                try:
+                    print_btn.config(state="normal")
+                    open_btn.config(state="normal")
+                except Exception:
+                    pass
+            except Exception as e:
+                messagebox.showerror("Error", str(e))
+        def do_open():
+            fp = filepath_var.get()
+            if not fp:
+                messagebox.showwarning("Open", "No report generated yet")
+                return
+            if not os.path.exists(fp):
+                messagebox.showerror("Open", "Report file not found")
+                return
+            ok = open_file(fp)
+            if not ok:
+                messagebox.showerror("Open", "Failed to open file")
+        def do_print():
+            fp = filepath_var.get()
+            if not fp:
+                messagebox.showwarning("Print", "No report generated yet")
+                return
+            if not os.path.exists(fp):
+                messagebox.showerror("Print", "Report file not found")
+                return
+            ok = print_file(fp)
+            if not ok:
+                messagebox.showerror("Print", "Failed to send to printer or printing not supported on this platform")
+        gen_btn = ttk.Button(dlg, text="Generate", command=do_generate)
+        gen_btn.grid(row=2, column=0, columnspan=2, pady=12)
+        open_btn = ttk.Button(dlg, text="Open Report", command=do_open, state="disabled")
+        open_btn.grid(row=3, column=0, padx=10, pady=4, sticky="w")
+        print_btn = ttk.Button(dlg, text="Print Report", command=do_print, state="disabled")
+        print_btn.grid(row=3, column=1, padx=10, pady=4, sticky="e")
+        ttk.Button(dlg, text="Close", command=dlg.destroy).grid(row=4, column=0, columnspan=2, pady=8)
+
+    def _show_bookings_by_room_meals(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("Bookings by Room Type and Meals")
+        dlg.geometry("1000x700")
+        report_data = self.booking_mgr.get_bookings_by_room_and_meals()
+        notebook = ttk.Notebook(dlg)
+        notebook.pack(fill="both", expand=True, padx=10, pady=10)
+        for room_type, data in report_data.items():
+            frame = ttk.Frame(notebook); notebook.add(frame, text=room_type)
+            with_frame = ttk.LabelFrame(frame, text="With Meals", padding=10); with_frame.pack(fill="both", expand=True, padx=5, pady=5)
+            with_tree = ttk.Treeview(with_frame, columns=("Name", "From", "To", "Occupants"), show="headings", height=10)
+            for col in ["Name", "From", "To", "Occupants"]:
+                with_tree.heading(col, text=col)
+            for b in data["with_meals"]:
+                with_tree.insert("", "end", values=(b.get("name", ""), b.get("from_date", ""), b.get("to_date", ""), b.get("occupants", 0)))
+            with_tree.pack(fill="both", expand=True)
+            ttk.Label(with_frame, text=f"Total: {len(data['with_meals'])} bookings", font=("Helvetica", 10, "bold")).pack(pady=5)
+            without_frame = ttk.LabelFrame(frame, text="Without Meals", padding=10); without_frame.pack(fill="both", expand=True, padx=5, pady=5)
+            without_tree = ttk.Treeview(without_frame, columns=("Name", "From", "To", "Occupants"), show="headings", height=10)
+            for col in ["Name", "From", "To", "Occupants"]:
+                without_tree.heading(col, text=col)
+            for b in data["without_meals"]:
+                without_tree.insert("", "end", values=(b.get("name", ""), b.get("from_date", ""), b.get("to_date", ""), b.get("occupants", 0)))
+            without_tree.pack(fill="both", expand=True)
+            ttk.Label(without_frame, text=f"Total: {len(data['without_meals'])} bookings", font=("Helvetica", 10, "bold")).pack(pady=5)
+        ttk.Button(dlg, text="Close", command=dlg.destroy).pack(pady=10)
+
+    def _show_email_settings(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("Email Settings")
+        dlg.geometry("600x500")
+        config = self.booking_mgr.email_config
+        main_frame = ttk.Frame(dlg, padding=20); main_frame.pack(fill="both", expand=True)
+        ttk.Label(main_frame, text="OUTGOING SMTP SERVER", font=("Helvetica", 12, "bold")).grid(row=0, column=0, columnspan=2, pady=(0,10), sticky="w")
+        ttk.Label(main_frame, text="Host:").grid(row=1, column=0, sticky="e", padx=5, pady=5)
+        host_var = tk.StringVar(value=config.get("outgoing", {}).get("host", ""))
+        ttk.Entry(main_frame, textvariable=host_var, width=40).grid(row=1, column=1, padx=5, pady=5)
+        ttk.Label(main_frame, text="Port:").grid(row=2, column=0, sticky="e", padx=5, pady=5)
+        port_var = tk.IntVar(value=config.get("outgoing", {}).get("port", 465))
+        ttk.Entry(main_frame, textvariable=port_var, width=40).grid(row=2, column=1, padx=5, pady=5)
+        use_ssl_var = tk.BooleanVar(value=config.get("outgoing", {}).get("use_ssl", True))
+        ttk.Checkbutton(main_frame, text="Use SSL/TLS", variable=use_ssl_var).grid(row=3, column=1, sticky="w", padx=5, pady=5)
+        ttk.Separator(main_frame, orient="horizontal").grid(row=4, column=0, columnspan=2, sticky="ew", pady=20)
+        ttk.Label(main_frame, text="AUTHENTICATION", font=("Helvetica", 12, "bold")).grid(row=5, column=0, columnspan=2, pady=(0,10), sticky="w")
+        ttk.Label(main_frame, text="Username/Email:").grid(row=6, column=0, sticky="e", padx=5, pady=5)
+        username_var = tk.StringVar(value=config.get("username", ""))
+        ttk.Entry(main_frame, textvariable=username_var, width=40).grid(row=6, column=1, padx=5, pady=5)
+        ttk.Label(main_frame, text="Password:").grid(row=7, column=0, sticky="e", padx=5, pady=5)
+        password_var = tk.StringVar()
+        ttk.Entry(main_frame, textvariable=password_var, show="*", width=40).grid(row=7, column=1, padx=5, pady=5)
+        ttk.Label(main_frame, text="(Leave blank to keep current)", font=("Helvetica", 8), foreground="gray").grid(row=8, column=1, sticky="w", padx=5)
+        ttk.Label(main_frame, text="From address:").grid(row=9, column=0, sticky="e", padx=5, pady=5)
+        from_addr_var = tk.StringVar(value=config.get("from_address", ""))
+        ttk.Entry(main_frame, textvariable=from_addr_var, width=40).grid(row=9, column=1, padx=5, pady=5)
+        ttk.Label(main_frame, text="Bookout notification window (days 2..7):").grid(row=10, column=0, sticky="e", padx=5, pady=5)
+        bookout_window_var = tk.IntVar(value=config.get("notifications", {}).get("bookout_window_days", 2))
+        ttk.Spinbox(main_frame, from_=2, to=7, textvariable=bookout_window_var, width=10).grid(row=10, column=1, sticky="w", padx=5, pady=5)
+        def save_settings():
+            config["outgoing"]["host"] = host_var.get()
+            config["outgoing"]["port"] = port_var.get()
+            config["outgoing"]["use_ssl"] = use_ssl_var.get()
+            config["username"] = username_var.get()
+            config["from_address"] = from_addr_var.get()
+            try:
+                config.setdefault("notifications", {})["bookout_window_days"] = int(bookout_window_var.get())
+            except Exception:
+                config.setdefault("notifications", {})["bookout_window_days"] = 2
+            if password_var.get():
+                if KEYRING_AVAILABLE:
+                    keyring_set_password(username_var.get(), host_var.get(), password_var.get())
+                    config["password"] = ""
+                else:
+                    config["password"] = password_var.get()
+            save_json(EMAIL_CONFIG_FILE, config)
+            messagebox.showinfo("Success", "Email settings saved")
+            dlg.destroy()
+        ttk.Button(main_frame, text="Save Settings", command=save_settings).grid(row=11, column=0, columnspan=2, pady=20)
+        def test_email():
+            test_to = simpledialog.askstring("Test Email", "Enter email address:")
+            if test_to:
+                try:
+                    if send_email_smtp(self.booking_mgr.email_config, test_to, "AFMDW Test", "Test email from AFMDW"):
+                        messagebox.showinfo("Success", "Test email sent!")
+                    else:
+                        messagebox.showerror("Failed", "Failed to send test email")
+                except Exception as e:
+                    messagebox.showerror("Error", str(e))
+        ttk.Button(main_frame, text="Send Test Email", command=test_email).grid(row=12, column=0, columnspan=2, pady=5)
+    def _manage_users(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("User Management")
+        dlg.geometry("800x600")
+        list_frame = ttk.LabelFrame(dlg, text="Users", padding=10); list_frame.pack(fill="both", expand=True, padx=10, pady=10)
+        columns = ("Username", "Full Name", "Admin", "Password Change Required")
+        user_tree = ttk.Treeview(list_frame, columns=columns, show="headings", height=15)
+        for col in columns:
+            user_tree.heading(col, text=col); user_tree.column(col, width=150)
+        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=user_tree.yview)
+        user_tree.configure(yscrollcommand=scrollbar.set)
+        user_tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        def refresh_users():
+            for item in user_tree.get_children():
+                user_tree.delete(item)
+            for username, data in self.booking_mgr.users.items():
+                user_tree.insert("", "end", values=(username, data.get("fullname", ""), "Yes" if data.get("is_admin") else "No", "Yes" if data.get("require_password_change") else "No"))
+        button_frame = ttk.Frame(dlg); button_frame.pack(fill="x", padx=10, pady=5)
+        def add_user():
+            add_dlg = tk.Toplevel(dlg); add_dlg.title("Add User"); add_dlg.geometry("400x300")
+            ttk.Label(add_dlg, text="Username:").grid(row=0, column=0, sticky="e", padx=10, pady=10)
+            username_var = tk.StringVar(); ttk.Entry(add_dlg, textvariable=username_var).grid(row=0, column=1, padx=10, pady=10)
+            ttk.Label(add_dlg, text="Password:").grid(row=1, column=0, sticky="e", padx=10, pady=10)
+            password_var = tk.StringVar(); ttk.Entry(add_dlg, textvariable=password_var, show="*").grid(row=1, column=1, padx=10, pady=10)
+            ttk.Label(add_dlg, text="Full Name:").grid(row=2, column=0, sticky="e", padx=10, pady=10)
+            fullname_var = tk.StringVar(); ttk.Entry(add_dlg, textvariable=fullname_var).grid(row=2, column=1, padx=10, pady=10)
+            is_admin_var = tk.BooleanVar(); ttk.Checkbutton(add_dlg, text="Administrator", variable=is_admin_var).grid(row=3, column=1, sticky="w", padx=10, pady=5)
+            require_pwd_var = tk.BooleanVar(); ttk.Checkbutton(add_dlg, text="Require Password Change", variable=require_pwd_var).grid(row=4, column=1, sticky="w", padx=10, pady=5)
+            def do_add():
+                try:
+                    self.booking_mgr.add_user(username_var.get(), password_var.get(), fullname_var.get(), require_pwd_var.get(), is_admin_var.get())
+                    messagebox.showinfo("Success", "User added"); add_dlg.destroy(); refresh_users()
+                except Exception as e:
+                    messagebox.showerror("Error", str(e))
+            ttk.Button(add_dlg, text="Add User", command=do_add).grid(row=5, column=0, columnspan=2, pady=20)
+        def delete_user():
+            selected = user_tree.selection()
+            if not selected:
+                messagebox.showwarning("Delete User", "Select a user"); return
+            username = user_tree.item(selected[0])["values"][0]
+            if username == "administrator":
+                messagebox.showerror("Error", "Cannot delete administrator"); return
+            if messagebox.askyesno("Confirm", f"Delete user '{username}'?"):
+                try:
+                    self.booking_mgr.delete_user(username); messagebox.showinfo("Success", "User deleted"); refresh_users()
+                except Exception as e:
+                    messagebox.showerror("Error", str(e))
+        def reset_password():
+            selected = user_tree.selection()
+            if not selected:
+                messagebox.showwarning("Reset", "Select a user"); return
+            username = user_tree.item(selected[0])["values"][0]
+            new_pwd = simpledialog.askstring("Reset Password", f"New password for {username}:", show="*")
+            if new_pwd:
+                try:
+                    self.booking_mgr.set_user_password(username, new_pwd, require_password_change=True); messagebox.showinfo("Success", "Password reset"); refresh_users()
+                except Exception as e:
+                    messagebox.showerror("Error", str(e))
+        ttk.Button(button_frame, text="Add User", command=add_user).pack(side="left", padx=5)
+        ttk.Button(button_frame, text="Delete User", command=delete_user).pack(side="left", padx=5)
+        ttk.Button(button_frame, text="Reset Password", command=reset_password).pack(side="left", padx=5)
+        ttk.Button(button_frame, text="Refresh", command=refresh_users).pack(side="left", padx=5)
+        ttk.Button(button_frame, text="Close", command=dlg.destroy).pack(side="right", padx=5)
+        refresh_users()
+
+    def _notify_due_bookouts(self, include_booked_out: bool = False):
+        today = date.today()
+        try:
+            cfg = self.booking_mgr.email_config.get("notifications", {})
+            window = int(cfg.get("bookout_window_days", 2))
+        except Exception:
+            window = 2
+        window = max(2, min(7, window))
+        key = f"{today.isoformat()}|{int(bool(include_booked_out))}|{window}"
+        if key in self._notified_flags:
+            return
+        due_overdue = []
+        due_today = []
+        due_in = {n: [] for n in range(1, window + 1)}
+        all_candidates = list(self.booking_mgr.bookings or [])
+        if include_booked_out:
+            all_candidates.extend(self.booking_mgr.booked_out or [])
+        for b in all_candidates:
+            try:
+                td = datetime.fromisoformat(b.get("to_date", "")).date()
+            except Exception:
+                continue
+            days_until = (td - today).days
+            if days_until < 0:
+                due_overdue.append(b)
+            elif days_until == 0:
+                due_today.append(b)
+            elif 1 <= days_until <= window:
+                due_in[days_until].append(b)
+        if not (due_overdue or due_today or any(len(lst) for lst in due_in.values())):
+            self._notified_flags.add(key)
+            return
+        dlg = tk.Toplevel(self)
+        dlg.title("Booked-out Notifications")
+        dlg.geometry("900x520")
+        header_text = f"Bookings due to be BOOKED OUT (window: next {window} days)"
+        ttk.Label(dlg, text=header_text, font=("Helvetica", 12, "bold")).pack(anchor="w", padx=10, pady=(10, 5))
+        frame = ttk.Frame(dlg)
+        frame.pack(fill="both", expand=True, padx=10, pady=5)
+        columns = ("Status", "Name", "Room", "To Date", "Occupants")
+        tree = ttk.Treeview(frame, columns=columns, show="headings", height=18)
+        for col in columns:
+            tree.heading(col, text=col)
+            tree.column(col, width=160 if col != "Status" else 120)
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        def insert_rows(listing, status_label):
+            for b in listing:
+                status = status_label
+                name = b.get("name", "")
+                room = b.get("room_type", "")
+                td = b.get("to_date", "")
+                occ = b.get("occupants", 0)
+                iid = b.get("id") or str(uuid.uuid4())
+                try:
+                    tree.insert("", "end", iid=iid, values=(status, name, room, td, occ))
+                except Exception:
+                    tree.insert("", "end", values=(status, name, room, td, occ))
+        if due_overdue:
+            insert_rows(due_overdue, "OVERDUE")
+        if due_today:
+            insert_rows(due_today, "DUE TODAY")
+        for n in range(1, window + 1):
+            lst = due_in.get(n, [])
+            if lst:
+                insert_rows(lst, f"DUE IN {n} DAY{'S' if n > 1 else ''}")
+        btn_frame = ttk.Frame(dlg)
+        btn_frame.pack(fill="x", padx=10, pady=10)
+        def open_selected():
+            sel = tree.selection()
+            if not sel:
+                messagebox.showwarning("Open", "Select a booking to open")
+                return
+            bid = sel[0]
+            booking = self.booking_mgr.get_booking_by_id(bid)
+            if not booking:
+                for rec in (self.booking_mgr.booked_out or []):
+                    if rec.get("id") == bid:
+                        booking = rec
+                        break
+            if booking:
+                self.current_booking_id = booking.get("id")
+                self._load_booking_into_form(booking)
+                self.is_edit_mode = True
+                try:
+                    self.cancel_edit_btn.config(state="normal")
+                    self.delete_booking_btn.config(state="normal")
+                except Exception:
+                    pass
+                dlg.destroy()
+                messagebox.showinfo("Loaded", "Booking loaded into form")
+        def mark_booked_out_selected():
+            sel = tree.selection()
+            if not sel:
+                messagebox.showwarning("Book Out", "Select a booking to mark as booked out")
+                return
+            bid = sel[0]
+            if messagebox.askyesno("Confirm", "Mark selected booking as booked out?"):
+                self.booking_mgr.bookout(bid, by_user=self.current_user)
+                self._refresh_list()
+                try:
+                    self._refresh_horizontal_availability()
+                except Exception:
+                    pass
+                try:
+                    tree.delete(bid)
+                except Exception:
+                    pass
+                messagebox.showinfo("Booked Out", "Booking marked as booked out")
+        ttk.Button(btn_frame, text="Open Selected", command=open_selected).pack(side="left", padx=5)
+        ttk.Button(btn_frame, text="Mark Booked Out", command=mark_booked_out_selected).pack(side="left", padx=5)
+        ttk.Button(btn_frame, text="Dismiss", command=dlg.destroy).pack(side="right", padx=5)
+        self._notified_flags.add(key)
+
+    def _review_future_booked_out(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("Review Future Booked Out")
+        dlg.geometry("900x520")
+        try:
+            cfg = self.booking_mgr.email_config.get("notifications", {})
+            window = int(cfg.get("bookout_window_days", 2))
+        except Exception:
+            window = 2
+        window = max(2, min(30, window))
+        header_text = f"Bookings due to be BOOKED OUT within next {window} days"
+        ttk.Label(dlg, text=header_text, font=("Helvetica", 12, "bold")).pack(anchor="w", padx=10, pady=(10, 5))
+        frame = ttk.Frame(dlg)
+        frame.pack(fill="both", expand=True, padx=10, pady=5)
+        columns = ("Status", "Name", "Room", "To Date", "Occupants", "Email")
+        tree = ttk.Treeview(frame, columns=columns, show="headings", height=18)
+        for col in columns:
+            tree.heading(col, text=col)
+            tree.column(col, width=140 if col != "Status" else 100)
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        today = date.today()
+        due_overdue = []
+        due_today = []
+        due_in = {n: [] for n in range(1, window + 1)}
+        all_candidates = list(self.booking_mgr.bookings or [])
+        for b in all_candidates:
+            try:
+                td = datetime.fromisoformat(b.get("to_date", "")).date()
+            except Exception:
+                continue
+            days_until = (td - today).days
+            if days_until < 0:
+                due_overdue.append(b)
+            elif days_until == 0:
+                due_today.append(b)
+            elif 1 <= days_until <= window:
+                due_in[days_until].append(b)
+        def insert_rows(listing, status_label):
+            for b in listing:
+                status = status_label
+                name = b.get("name", "")
+                room = b.get("room_type", "")
+                td = b.get("to_date", "")
+                occ = b.get("occupants", 0)
+                email = b.get("email", "")
+                iid = b.get("id") or str(uuid.uuid4())
+                try:
+                    tree.insert("", "end", iid=iid, values=(status, name, room, td, occ, email))
+                except Exception:
+                    tree.insert("", "end", values=(status, name, room, td, occ, email))
+        if due_overdue:
+            insert_rows(due_overdue, "OVERDUE")
+        if due_today:
+            insert_rows(due_today, "DUE TODAY")
+        for n in range(1, window + 1):
+            lst = due_in.get(n, [])
+            if lst:
+                insert_rows(lst, f"DUE IN {n} DAY{'S' if n > 1 else ''}")
+        btn_frame = ttk.Frame(dlg)
+        btn_frame.pack(fill="x", padx=10, pady=10)
+        def open_selected():
+            sel = tree.selection()
+            if not sel:
+                messagebox.showwarning("Open", "Select a booking to open")
+                return
+            bid = sel[0]
+            booking = self.booking_mgr.get_booking_by_id(bid)
+            if booking:
+                self.current_booking_id = booking.get("id")
+                self._load_booking_into_form(booking)
+                self.is_edit_mode = True
+                try:
+                    self.cancel_edit_btn.config(state="normal")
+                    self.delete_booking_btn.config(state="normal")
+                except Exception:
+                    pass
+                dlg.destroy()
+                messagebox.showinfo("Loaded", "Booking loaded into form")
+        def mark_booked_out_selected():
+            sel = tree.selection()
+            if not sel:
+                messagebox.showwarning("Book Out", "Select a booking to mark as booked out")
+                return
+            bid = sel[0]
+            if messagebox.askyesno("Confirm", "Mark selected booking as booked out?"):
+                self.booking_mgr.bookout(bid, by_user=self.current_user)
+                self._refresh_list()
+                try:
+                    self._refresh_horizontal_availability()
+                except Exception:
+                    pass
+                try:
+                    tree.delete(bid)
+                except Exception:
+                    pass
+                messagebox.showinfo("Booked Out", "Booking marked as booked out")
+        def send_confirmation_selected():
+            sel = tree.selection()
+            if not sel:
+                messagebox.showwarning("Email", "Select a booking to email")
+                return
+            bid = sel[0]
+            booking = self.booking_mgr.get_booking_by_id(bid)
+            if not booking:
+                messagebox.showerror("Email", "Booking not found")
+                return
+            self.current_booking_id = bid
+            self._send_email_confirmation()
+        ttk.Button(btn_frame, text="Open Selected", command=open_selected).pack(side="left", padx=5)
+        ttk.Button(btn_frame, text="Mark Booked Out", command=mark_booked_out_selected).pack(side="left", padx=5)
+        ttk.Button(btn_frame, text="Send Confirmation Email", command=send_confirmation_selected).pack(side="left", padx=5)
+        ttk.Button(btn_frame, text="Close", command=dlg.destroy).pack(side="right", padx=5)
+
+
+# ===== MAIN ENTRY POINT =====
+def main():
+    print("=" * 70)
+    print("AFMDW ACCOMMODATION MANAGEMENT CENTRE")
+    print(f"Bookings folder: {BOOKINGS_DIR}")
+    print(f"Monthly reports folder: {REPORTS_DIR}")
+    print("=" * 70)
+    app = AccommodationApp()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
